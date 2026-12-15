@@ -14,7 +14,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from dkatchr.clients.osv import OSVClient
-from dkatchr.config import OSV_BATCH_SIZE
+from dkatchr.config import LOCKFILE_SOURCES, OSV_BATCH_SIZE
 from dkatchr.logger import log
 from dkatchr.output.schema import empty_row
 from dkatchr.parsers import ECOSYSTEM_NAME_FIELD
@@ -255,7 +255,7 @@ def osv_enrich(
         resolved_pairs: set[tuple[str, str, str]] = {
             (dep["ecosystem"], dep["package"], os.path.dirname(dep.get("file", "")))
             for dep in inv
-            if dep.get("version_source") == "resolved"
+            if dep.get("version_source") in LOCKFILE_SOURCES
             and dep.get("package")
             and dep.get("version")
             and dep.get("origin", "registry") == "registry"

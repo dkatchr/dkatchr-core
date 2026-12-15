@@ -89,6 +89,7 @@ def expand_image_runtimes(inventory: list[dict], resolve=None) -> list[dict]:
                 continue
             seen.add(key)
             r = {"file": row["file"], "ecosystem": "Runtime", "package": rt, "version": version,
+                 "version_kind": "declared_minimum" if source == "minimum" else "exact",
                  "version_source": source, "origin": "registry", "spec": row.get("image", ""),
                  "spec_kind": kind, "precision": precision, "line": row.get("line"),
                  "image": row.get("image")}
@@ -110,7 +111,7 @@ def expand_image_runtimes(inventory: list[dict], resolve=None) -> list[dict]:
             if key not in seen:
                 seen.add(key)
                 r = {"file": row["file"], "ecosystem": "OS", "package": distro[0], "version": distro[1],
-                     "version_source": "image_tag", "origin": "registry", "spec": row.get("image", ""),
+                     "version_kind": "inferred", "version_source": "image_tag", "origin": "registry", "spec": row.get("image", ""),
                      "spec_kind": "line", "line": row.get("line"), "image": row.get("image")}
                 if build:
                     r["scope"] = "dev"

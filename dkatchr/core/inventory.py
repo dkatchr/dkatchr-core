@@ -8,7 +8,11 @@ formatting. The old name 'output.py' hid that.
 
 import os
 
+from dkatchr.config import LOCKFILE_SOURCES
+
 from dkatchr.parsers import manifest_handler
+from dkatchr.parsers._common import mark_dev_closure
+from dkatchr.parsers._diagnostics import malformed
 
 
 def extract_file_inventory(file_path: str, content: str) -> list[dict]:
@@ -21,10 +25,15 @@ def extract_file_inventory(file_path: str, content: str) -> list[dict]:
     if handler is None:
         return []
     ecosystem, parser = handler
-    return [_to_row(file_path, ecosystem, dep) for dep in parser(content)]
+    try:
+        return [_to_row(file_path, ecosystem, dep) for dep in parser(content)]
+    except Exception:
+        # Historical callers expect a list. A scanning caller additionally
+        # collects the parse failure for the specific file being processed.
+        return malformed()
 
 
-def extract_maven_project_inventory(poms: dict[str, str]) -> list[dict]:
+def extract_maven_project_inventory(poms: dict[str, str], on_issues=None) -> list[dict]:
     """Inventory rows for all of a repo's pom.xml files at once, so each pom
     inherits properties and managed versions from its in-repo parents and
     BOMs (see dkatchr.parsers.maven.resolve_maven_project). The per-file
@@ -32,7 +41,7 @@ def extract_maven_project_inventory(poms: dict[str, str]) -> list[dict]:
     (the historical walk)."""
     from dkatchr.parsers.maven import resolve_maven_project
     rows: list[dict] = []
-    for path, deps in resolve_maven_project(poms).items():
+    for path, deps in resolve_maven_project(poms, on_issues).items():
         rows.extend(_to_row(path, "Maven", dep) for dep in deps)
     return rows
 
@@ -44,6 +53,7 @@ def _to_row(file_path: str, ecosystem: str, dep: dict) -> dict:
         "package":        dep["package"],
         "version":        dep["version"],
         "version_source": dep["version_source"],
+        "version_kind":   dep["version_kind"],
         # Where the dependency resolves from. Parsers set a non-registry
         # origin (path|git|workspace|url) only when they detect one;
         # "registry" is materialized here so every row carries the field
@@ -54,6 +64,8 @@ def _to_row(file_path: str, ecosystem: str, dep: dict) -> dict:
     # only when the format records one (absent = no signal, deliberately
     # NOT materialized: absence must never read as public or private).
     # Consumed by the Dependency Confusion Exposure audit check.
+    if "requirement" in dep:
+        row["requirement"] = dep["requirement"]
     if dep.get("resolved_url"):
         row["resolved_url"] = dep["resolved_url"]
     # Dependency edges (names this package depends on), for the
@@ -95,7 +107,7 @@ def propagate_dev_scope(inventory: list[dict]) -> None:
     for row in inventory:
         by_dir.setdefault((row.get("ecosystem", ""), os.path.dirname(row.get("file", ""))), []).append(row)
     locked_dirs = {k for k, rows in by_dir.items()
-                   if any(r.get("version_source") == "resolved" for r in rows)}
+                   if any(r.get("version_source") in LOCKFILE_SOURCES for r in rows)}
     for (eco, d), rows in by_dir.items():
         lock_rows = [r for r in rows
                      if os.path.basename(r.get("file", "")) in _NO_DEV_INFO_LOCKFILES]
@@ -116,24 +128,16 @@ def propagate_dev_scope(inventory: list[dict]) -> None:
         if not any(declared.values()):
             continue                            # no dev roots: nothing to mark
         roots = set(declared) | {r["package"] for r in lock_rows if r.get("direct")}
-        edges: dict[str, set[str]] = {}
-        for r in lock_rows:
-            edges.setdefault(r["package"], set()).update(r.get("depends_on") or [])
+        mark_dev_closure(lock_rows, {n for n in roots if not declared.get(n, False)},
+                         {n for n in roots if declared.get(n, False)})
 
-        def reach(starts: set[str]) -> set[str]:
-            seen, stack = set(starts), list(starts)
-            while stack:
-                for nxt in edges.get(stack.pop(), ()):
-                    if nxt not in seen:
-                        seen.add(nxt)
-                        stack.append(nxt)
-            return seen
 
-        runtime = reach({n for n in roots if not declared.get(n, False)})
-        dev = reach({n for n in roots if declared.get(n, False)})
-        for r in lock_rows:
-            if r["package"] in dev and r["package"] not in runtime:
-                r["scope"] = "dev"
+def prefer_cargo_lock(inventory: list[dict]) -> list[dict]:
+    """Only use Cargo declarations as inventory when their crate is unlocked."""
+    locked = {(os.path.dirname(r["file"]), r["package"]) for r in inventory
+              if os.path.basename(r["file"]) == "Cargo.lock"}
+    return [r for r in inventory if os.path.basename(r["file"]) != "Cargo.toml"
+            or (os.path.dirname(r["file"]), r["package"]) not in locked]
 
 
 def dedupe_inventory(inventory: list[dict]) -> list[dict]:
@@ -178,8 +182,8 @@ def dedupe_inventory(inventory: list[dict]) -> list[dict]:
             best[key] = dep
             order.append(key)
             continue
-        if (existing.get("version_source") == "resolved"
-                and dep.get("version_source") != "resolved"):
+        if (existing.get("version_source") in LOCKFILE_SOURCES
+                and dep.get("version_source") not in LOCKFILE_SOURCES):
             # We kept a resolved (lockfile) entry, but this one is declared
             # (manifest) for the same exact version — prefer the declared
             # manifest so blame lands on the file where the dep was added.
@@ -192,8 +196,15 @@ def dedupe_inventory(inventory: list[dict]) -> list[dict]:
         # Leaving it "declared" made osv_enrich skip the version whenever the
         # package had other resolved versions in the repo (^4.1.0 + a lockfile
         # 4.1.0 alongside 3.14.1 elsewhere -> 4.1.0 was never queried).
-        if "resolved" in (kept.get("version_source"), other.get("version_source")):
-            kept["version_source"] = "resolved"
+        sources = {kept.get("version_source"), other.get("version_source")}
+        if sources & LOCKFILE_SOURCES:
+            kept["version_source"] = "lockfile" if "lockfile" in sources else "resolved"
+            kept["version_kind"] = "exact"
+        elif other.get("version_kind") == "exact":
+            kept["version_kind"] = "exact"
+        for field in ("resolved_url", "requirement"):
+            if field in other:
+                kept.setdefault(field, other[field])
         # Dev-only survives a merge only when BOTH rows say so: one runtime
         # occurrence makes the package part of the shipped product.
         if not (kept.get("scope") == "dev" and other.get("scope") == "dev"):

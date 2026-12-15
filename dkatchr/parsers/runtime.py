@@ -34,6 +34,7 @@ import json
 import os
 import re
 
+from dkatchr.parsers._diagnostics import malformed
 from dkatchr.config import (
     THIRD_PARTY_DIRS,
     IMAGE_REGISTRY_DEFAULT,
@@ -127,6 +128,9 @@ def _row(path, runtime, spec, line, scope=None, **extra) -> dict | None:
     if scope == "dev":
         row["scope"] = "dev"
     row.update(extra)
+    row["version_kind"] = "exact" if row["version_source"] == "exact" else "declared_minimum"
+    if row["version_kind"] == "declared_minimum":
+        row["requirement"] = row["spec"]
     return row
 
 
@@ -169,6 +173,7 @@ def _image_row(path, ref, line, scope=None, stage=None) -> dict | None:
     row = {"file": path, "ecosystem": "ContainerImage",
            "package": f"{img['registry']}/{img['repository']}",
            "version": img["digest"] or img["tag"], "version_source": "image_tag",
+           "version_kind": "exact" if img["digest"] else "declared_minimum",
            "origin": "registry", "image": img["ref"], "spec": ref.strip(), "line": line}
     if stage:
         row["stage"] = stage
@@ -319,6 +324,7 @@ def _json_get(content: str, *keys):
     try:
         d = json.loads(content)
     except (ValueError, TypeError):
+        malformed()
         return None
     for k in keys:
         if not isinstance(d, dict):
@@ -344,7 +350,7 @@ def extract_runtime_inventory(path: str, content: str) -> list[dict]:
     try:
         rows = _dispatch(path, base, content)
     except Exception:  # noqa: BLE001 — one malformed file never breaks a scan
-        return []
+        return malformed()
     return [r for r in rows if r]
 
 

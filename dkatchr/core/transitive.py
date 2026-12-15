@@ -34,6 +34,8 @@ import os
 import re
 from typing import Callable
 
+from dkatchr.config import LOCKFILE_SOURCES
+
 _EXACTISH = re.compile(r"^[0-9][0-9A-Za-z.+_-]*$")
 
 
@@ -60,7 +62,7 @@ def expand_transitive(
         eco = row.get("ecosystem", "")
         d = os.path.dirname(row.get("file", ""))
         known.add((eco, d, _norm(eco, row.get("package", ""))))
-        if row.get("version_source") == "resolved":
+        if row.get("version_source") in LOCKFILE_SOURCES:
             locked.add((eco, d))
 
     roots: dict[tuple[str, str, str], list[dict]] = {}
@@ -120,6 +122,7 @@ def expand_transitive(
                     "package":        name,
                     "version":        ver,
                     "version_source": "transitive",
+                    "version_kind":   "inferred",
                     "origin":         "registry",
                     "depends_on":     list(node.get("deps") or []),
                 }

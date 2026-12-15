@@ -7,14 +7,8 @@ Absent origin means "registry" (the default the inventory layer materializes).
 Non-registry rows keep the RAW spec as their version (there is no meaningful
 semver to clean), and are excluded from OSV queries by the enrichment layer.
 
-Dependency `resolved_url` (Dependency Confusion Exposure signal): lockfile
-parsers additionally carry the URL the lockfile RECORDS the dependency as
-resolving from, when the format records one — package-lock.json's `resolved`
-field (v1 and v2/v3) and yarn v1's per-stanza `resolved "…"` line. Absent means
-the format doesn't record it: yarn Berry (`resolution: "pkg@npm:ver"`) and pnpm
-(`resolution: {integrity: …}`) carry a resolution PROTOCOL but no URL (verified
-against real lockfiles), so their coverage is protocol-level only — the
-historical confusion check cannot see which registry host served them.
+Lockfile rows include a recorded registry or artifact URL if available.
+Berry npm locators and pnpm integrity hashes alone do not identify a host.
 
 Dependency `depends_on` (dependency-graph reachability): every LOCKFILE parser
 attaches the names each package depends on (dependencies + optional + peer —
@@ -27,13 +21,15 @@ graph, so its rows carry no `depends_on` (= edges unknown).
 import json
 import re
 
-from dkatchr.parsers._common import clean_declared_version
+import yaml
 
-# Known registry-tarball hosts seen in yarn.lock resolution URLs. Used only to
-# AVOID mislabeling a registry tarball URL as origin="url" — endpoint config,
-# not package knowledge.
-_REGISTRY_URL_HOSTS = ("registry.npmjs.org", "registry.yarnpkg.com", "npm.pkg.github.com")
+try:
+    from yaml import CBaseLoader as LockfileLoader
+except ImportError:  # PyYAML builds without libyaml
+    from yaml import BaseLoader as LockfileLoader
 
+from dkatchr.parsers._diagnostics import malformed, unresolved
+from dkatchr.parsers._common import clean_declared_version, declared_dependency, mark_dev_closure
 
 def _declared_spec_origin(spec: str) -> str | None:
     """Classify a package.json / yarn descriptor spec string.
@@ -48,9 +44,9 @@ def _declared_spec_origin(spec: str) -> str | None:
     if s.startswith(("git+", "git://", "git@", "github:", "gitlab:", "bitbucket:")):
         return "git"
     if s.startswith(("http://", "https://")):
-        if any(host in s for host in _REGISTRY_URL_HOSTS):
-            return None
-        return "git" if ("github.com" in s or s.endswith(".git")) else "url"
+        return "git" if s.split("#", 1)[0].endswith(".git") else "url"
+    if re.match(r"^[a-z][a-z\d+.-]*:", s, re.I) and not s.startswith("npm:"):
+        return "unknown"
     return None
 
 
@@ -58,25 +54,24 @@ def from_package_json(text: str) -> list[dict]:
     try:
         data = json.loads(text)
     except Exception:
-        return []
+        return malformed()
     deps = []
     for section in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
         for name, ver in (data.get(section) or {}).items():
             if not isinstance(ver, str) or not ver:
                 continue
             origin = _declared_spec_origin(ver)
-            if origin:
-                # Keep the raw spec as the version — "file:../pkg" has no
-                # cleanable semver, and the spec IS the useful information.
-                deps.append({"package": name, "version": ver,
-                             "version_source": "declared", "origin": origin})
+            cleaned = ver if origin else clean_declared_version(ver)
+            if not cleaned:
+                unresolved(name)
                 continue
-            cleaned = clean_declared_version(ver)
-            if cleaned:
-                dep = {"package": name, "version": cleaned, "version_source": "declared"}
-                if section == "devDependencies":
-                    dep["scope"] = "dev"
-                deps.append(dep)
+            exact = bool(re.fullmatch(r"[=v]?\s*\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", ver))
+            dep = declared_dependency(name, ver, cleaned, exact=exact)
+            if origin:
+                dep["origin"] = origin
+            if section == "devDependencies":
+                dep["scope"] = "dev"
+            deps.append(dep)
     return deps
 
 
@@ -95,18 +90,27 @@ def from_package_lock(text: str) -> list[dict]:
     try:
         data = json.loads(text)
     except Exception:
-        return []
+        return malformed()
 
     deps: list[dict] = []
     edges: dict[str, set[str]] = {}
+    if not any(key in data for key in ("lockfileVersion", "dependencies", "packages")):
+        return malformed()
     lock_version = data.get("lockfileVersion", 1)
 
+    if lock_version not in (1, 2, 3):
+        return malformed()
+    if lock_version >= 2 and "packages" not in data and "dependencies" not in data:
+        return malformed()
     if lock_version >= 2 and "packages" in data:
         # v2/v3: keys are "" (root), "node_modules/pkg",
         # "node_modules/a/node_modules/b" for nested packages, or a bare
         # in-repo path like "packages/foo" for workspace members.
         for key, meta in data["packages"].items():
-            if not key or not isinstance(meta, dict):
+            if not key:
+                continue
+            if not isinstance(meta, dict):
+                malformed()
                 continue
             origin = None
             if "node_modules/" not in key:
@@ -139,7 +143,7 @@ def from_package_lock(text: str) -> list[dict]:
                 resolved = meta.get("resolved")
                 fallback = resolved if (isinstance(resolved, str) and resolved) else key
                 dep = {"package": name, "version": ver or fallback,
-                       "version_source": "resolved"}
+                       "version_source": "resolved", "version_kind": "exact"}
                 if origin:
                     dep["origin"] = origin
                 if isinstance(resolved, str) and resolved:
@@ -150,51 +154,38 @@ def from_package_lock(text: str) -> list[dict]:
                 if meta.get("dev") is True:
                     dep["scope"] = "dev"
                 deps.append(dep)
+            else:
+                malformed()
     else:
         # v1: flat "dependencies" dict, may have nested "dependencies" inside each entry.
         def _walk(obj: dict) -> None:
             for name, meta in obj.items():
                 if not isinstance(meta, dict):
+                    malformed()
                     continue
                 ver = meta.get("version", "")
                 bucket = edges.setdefault(name, set())
                 if isinstance(meta.get("requires"), dict):
                     bucket.update(meta["requires"].keys())
                 if ver:
-                    dep = {"package": name, "version": ver, "version_source": "resolved"}
+                    dep = {"package": name, "version": ver, "version_source": "resolved", "version_kind": "exact"}
                     resolved = meta.get("resolved")
+                    origin = _declared_spec_origin(ver)
+                    if origin:
+                        dep["origin"] = origin
                     if isinstance(resolved, str) and resolved:
                         dep["resolved_url"] = resolved
                     if meta.get("dev") is True:
                         dep["scope"] = "dev"
                     deps.append(dep)
+                else:
+                    malformed()
                 nested = meta.get("dependencies")
                 if isinstance(nested, dict):
                     _walk(nested)
         _walk(data.get("dependencies") or {})
 
     return _attach_edges(deps, edges)
-
-
-def _yarn_key_origin(spec: str) -> str | None:
-    """Best-effort protocol detection on the part of a yarn.lock entry key
-    after `name@`. Berry keys carry an explicit protocol ("npm:^1.0.0",
-    "workspace:packages/foo", "portal:../x"); classic keys carry the raw
-    declared spec. Ambiguous specs return None (treated as registry)."""
-    s = (spec or "").strip().strip('"')
-    if s.startswith("npm:"):
-        return None                       # explicit registry protocol (Berry)
-    if s.startswith(("workspace:",)):
-        return "workspace"
-    if s.startswith(("file:", "link:", "portal:")):
-        return "path"
-    if s.startswith(("git+", "git://", "git@", "github:", "gitlab:", "bitbucket:")):
-        return "git"
-    if s.startswith(("http://", "https://")):
-        if any(host in s for host in _REGISTRY_URL_HOSTS):
-            return None
-        return "git" if ("github.com" in s or s.endswith(".git")) else "url"
-    return None
 
 
 # Inside a yarn.lock entry: a `dependencies:` / `optionalDependencies:` /
@@ -248,31 +239,33 @@ def _yarn_edges(text: str) -> dict[str, set[str]]:
 
 def from_yarn_lock(text: str) -> list[dict]:
     """Handles both classic (v1) and Berry (v2+) formats."""
-    return _attach_edges(_from_yarn_lock_rows(text), _yarn_edges(text))
+    if re.search(r"^__metadata:", text, re.MULTILINE):
+        rows = []
+        data = yaml.load(text, Loader=LockfileLoader)
+        for descriptor, meta in data.items():
+            if descriptor == "__metadata":
+                continue
+            locator = meta.get("resolution") or descriptor.split(",")[0]
+            name, spec = _locator(locator.strip())
+            if not meta.get("version"):
+                malformed()
+                continue
+            origin = _declared_spec_origin(spec)
+            row = {"package": name, "version": meta["version"], "version_source": "lockfile",
+                   "origin": origin or "registry", "version_kind": "exact",
+                   "depends_on": sorted({n for sec in _EDGE_SECTIONS for n in meta.get(sec, {})})}
+            if spec.startswith(("http://", "https://", "git+", "git://")):
+                row["resolved_url"] = spec
+            rows.append(row)
+        return rows
+    rows = _from_yarn_lock_rows(text)
+    if not rows and any(line.strip() and not line.startswith("#") for line in text.splitlines()):
+        return malformed()
+    return _attach_edges(rows, _yarn_edges(text))
 
 
 def _from_yarn_lock_rows(text: str) -> list[dict]:
     deps: list[dict] = []
-
-    if "__metadata:" in text:
-        # Berry (v2+) format:
-        #   "@babel/core@npm:^7.0.0":
-        #     version: 7.20.0
-        entry_re = re.compile(
-            r'^"?(@?[^@"\n]+)@([^"\n]+?)"?:\n\s+version:\s+([^\n]+)',
-            re.MULTILINE,
-        )
-        for m in entry_re.finditer(text):
-            name = m.group(1).strip().strip('"')
-            ver  = m.group(3).strip().strip('"')
-            if name and ver:
-                dep = {"package": name, "version": ver, "version_source": "resolved"}
-                origin = _yarn_key_origin(m.group(2))
-                if origin:
-                    dep["origin"] = origin
-                deps.append(dep)
-        return deps
-
     # Classic v1 format:
     #   "lodash@^4.17.4", "lodash@^4.17.11":
     #     version "4.17.21"
@@ -305,8 +298,8 @@ def _from_yarn_lock_rows(text: str) -> list[dict]:
             name = nm.group(1).strip('"').strip()
             if name and name not in seen_in_stanza:
                 seen_in_stanza.add(name)
-                dep = {"package": name, "version": ver, "version_source": "resolved"}
-                origin = _yarn_key_origin(nm.group(2))
+                dep = {"package": name, "version": ver, "version_source": "resolved", "version_kind": "exact"}
+                origin = _declared_spec_origin(nm.group(2))
                 if origin:
                     dep["origin"] = origin
                 if resolved_url:
@@ -364,6 +357,13 @@ def _pnpm_edges(text: str) -> dict[str, set[str]]:
 
 def from_pnpm_lock(text: str) -> list[dict]:
     """Supports v5 (pnpm 6), v6 (pnpm 7/8), v9 (pnpm 9)."""
+    doc = yaml.load(text, Loader=LockfileLoader)
+    if not isinstance(doc, dict) or "lockfileVersion" not in doc:
+        return malformed()
+    if doc["lockfileVersion"].split(".")[0] == "9":
+        return _pnpm_v9(doc)
+    if doc["lockfileVersion"].split(".")[0] not in ("5", "6"):
+        return malformed()
     return _attach_edges(_from_pnpm_lock_rows(text), _pnpm_edges(text))
 
 
@@ -375,7 +375,7 @@ def _from_pnpm_lock_rows(text: str) -> list[dict]:
         key = (name, ver)
         if key not in seen:
             seen.add(key)
-            deps.append({"package": name, "version": ver, "version_source": "resolved"})
+            deps.append({"package": name, "version": ver, "version_source": "resolved", "version_kind": "exact"})
 
     # v5: /lodash/4.17.21:  or  /@scope/pkg/1.0.0:
     # Keys sit under `packages:` indented by 2 spaces in real lockfiles; the
@@ -390,36 +390,100 @@ def _from_pnpm_lock_rows(text: str) -> list[dict]:
     for m in v6.finditer(text):
         _add(m.group(1), m.group(2))
 
-    # v9 packages section: entries like "  lodash@4.17.21:" — and SCOPED keys,
-    # which pnpm/js-yaml single-quotes because '@' is a reserved YAML indicator:
-    # "  '@scope/pkg@1.0.0':". Mirror the v9_url regex's leading `'?` + `'`-excluded
-    # char classes + trailing `'?` so quoted scoped keys are parsed (without it,
-    # every scoped dep in a pnpm v9 lockfile was silently dropped).
-    # Literal two-space indent: `\s{2}` also matched "\n " across a blank line
-    # and produced bogus " /name" rows from v6 keys.
-    v9 = re.compile(r"^ {2}'?(@?[^@\n/' ][^@\n']*)@(\d[^:\s(']*)(?:\([^\n']*\))?'?:", re.MULTILINE)
-    for m in v9.finditer(text):
-        _add(m.group(1).strip(), m.group(2))
-
-    # v9 git/URL entries: "  pkg@https://codeload.github.com/…:" or
-    # "  pkg@git+https://…:". Best-effort — the version slot keeps the raw
-    # spec. v5/v6 git entries don't carry the package name in their key at
-    # all ("github.com/user/repo/sha:") and are skipped as ambiguous.
-    v9_url = re.compile(
-        # The URL itself contains ':' ("https://"), so match to the key's
-        # trailing ':' at end of line rather than stopping at the first ':'.
-        r"^ {2}'?(@?[^@\n/' ][^@\n']*)@((?:git\+|git://|https?://)[^\s(']*?)'?:[ \t]*$",
-        re.MULTILINE,
-    )
-    for m in v9_url.finditer(text):
-        name, spec = m.group(1).strip(), m.group(2)
-        key = (name, spec)
-        if key in seen:
-            continue
-        seen.add(key)
-        origin = "git" if (spec.startswith(("git+", "git://"))
-                           or "github.com" in spec or spec.endswith(".git")) else "url"
-        deps.append({"package": name, "version": spec,
-                     "version_source": "resolved", "origin": origin})
-
     return deps
+
+
+def _locator(value):
+    at = value.find("@", 1)  # skip leading @ in a scoped package
+    if at < 1 or at == len(value) - 1:
+        raise ValueError("Invalid package locator")
+    return value[:at], value[at + 1:]
+
+
+def _pnpm_v9(doc):
+    snapshots = doc.get("snapshots", {})
+    edges = {}
+    for locator, meta in snapshots.items():
+        key = locator.split("(", 1)[0]
+        edges.setdefault(key, set()).update(n for sec in _EDGE_SECTIONS for n in meta.get(sec, {}))
+    rows = []
+    for locator, meta in doc.get("packages", {}).items():
+        name, spec = _locator(locator)
+        resolution = meta.get("resolution", {})
+        origin = _declared_spec_origin(spec)
+        if resolution.get("type") == "git":
+            origin = "git"
+        url = resolution.get("tarball") or resolution.get("repo")
+        if not url and spec.startswith(("https://", "http://", "git+")):
+            url = spec
+        row = {"package": name, "version": meta.get("version") or spec,
+               "origin": origin or "registry", "version_source": "lockfile", "version_kind": "exact"}
+        if locator in edges:
+            row["depends_on"] = sorted(edges[locator] | set(meta.get("peerDependencies", {})))
+        if url:
+            row["resolved_url"] = url
+        rows.append(row)
+    if all("depends_on" in row for row in rows):
+        _mark_workspace_dev(rows, doc.get("importers", {}))
+    return rows
+
+
+def from_shrinkwrap(text: str) -> list[dict]:
+    rows = from_package_lock(text)
+    for row in rows:
+        row["version_source"] = "lockfile"
+        row.setdefault("origin", "registry")
+    return rows
+
+
+def _mark_workspace_dev(rows, workspaces):
+    runtime, dev = set(), set()
+    for workspace in workspaces.values():
+        runtime.update(name for sec in _EDGE_SECTIONS for name in workspace.get(sec, {}))
+        dev.update(workspace.get("devDependencies", {}))
+    mark_dev_closure(rows, runtime, dev)
+
+
+# Match string tokens first so comment markers and commas inside strings
+# (especially https:// URLs) survive both JSONC normalization passes.
+_JSON_STRING = r'"(?:\\.|[^"\\])*"'
+_JSON_COMMENTS = re.compile(_JSON_STRING + r"|//[^\n]*|/\*.*?\*/", re.DOTALL)
+_JSON_COMMAS = re.compile(_JSON_STRING + r"|,(?=\s*[}\]])")
+
+
+def from_bun_lock(text: str) -> list[dict]:
+    text = _JSON_COMMENTS.sub(lambda m: m[0] if m[0][0] == '"' else " ", text)
+    doc = json.loads(_JSON_COMMAS.sub(lambda m: "" if m[0] == "," else m[0], text))
+    if doc.get("lockfileVersion", 1) not in (0, 1):
+        return malformed()
+    rows = []
+    workspaces = doc.get("workspaces", {})
+    for entry in doc["packages"].values():
+        if not isinstance(entry, list) or not entry:
+            malformed()
+            continue
+        name, spec = _locator(entry[0])
+        origin = _declared_spec_origin(spec)
+        meta = next((item for item in entry[1:] if isinstance(item, dict)), {})
+        if origin == "workspace":
+            meta = workspaces.get(spec.removeprefix("workspace:"), meta)
+        url = next((item for item in entry[1:] if isinstance(item, str)
+                    and item.startswith(("https://", "http://", "git+"))), None)
+        if not url and spec.startswith(("https://", "http://", "git+")):
+            url = spec
+        if not origin and not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", spec):
+            unresolved(name)
+            continue
+        row = {"package": name, "version": meta.get("version") or spec, "version_source": "lockfile",
+               "version_kind": "exact", "origin": origin or "registry",
+               "depends_on": sorted({n for sec in _EDGE_SECTIONS for n in meta.get(sec, {})})}
+        if url:
+            row["resolved_url"] = url
+        rows.append(row)
+    _mark_workspace_dev(rows, workspaces)
+    return rows
+
+
+def from_bun_lockb(_content):
+    unresolved()
+    return []

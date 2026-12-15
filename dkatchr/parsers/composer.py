@@ -1,15 +1,17 @@
 """Packagist (Composer): composer.json (declared), composer.lock (resolved)."""
 
 import json
+import re
 
-from dkatchr.parsers._common import clean_declared_version
+from dkatchr.parsers._diagnostics import malformed, unresolved
+from dkatchr.parsers._common import clean_declared_version, declared_dependency
 
 
 def from_composer_json(text: str) -> list[dict]:
     try:
         data = json.loads(text)
     except Exception:
-        return []
+        return malformed()
     deps = []
     for section in ("require", "require-dev"):
         for name, ver in (data.get(section) or {}).items():
@@ -17,10 +19,12 @@ def from_composer_json(text: str) -> list[dict]:
                 continue
             cleaned = clean_declared_version(ver)
             if cleaned:
-                dep = {"package": name, "version": cleaned, "version_source": "declared"}
+                dep = declared_dependency(name, ver, cleaned, exact=bool(re.fullmatch(r"=?v?\d+(?:\.\d+)*(?:[-+][\w.+-]+)?", ver)))
                 if section == "require-dev":
                     dep["scope"] = "dev"
                 deps.append(dep)
+            else:
+                unresolved(name)
     return deps
 
 
@@ -82,8 +86,10 @@ def from_composer_lock(text: str) -> list[dict]:
     try:
         data = json.loads(text)
     except Exception:
-        return []
+        return malformed()
     deps = []
+    if "packages" not in data and "packages-dev" not in data:
+        return malformed()
     for section in ("packages", "packages-dev"):
         for pkg in (data.get(section) or []):
             if not isinstance(pkg, dict):
@@ -91,7 +97,7 @@ def from_composer_lock(text: str) -> list[dict]:
             name = pkg.get("name")
             ver  = (pkg.get("version") or "").lstrip("v")
             if name and ver:
-                dep = {"package": name, "version": ver, "version_source": "resolved",
+                dep = {"package": name, "version": ver, "version_source": "resolved", "version_kind": "exact",
                        "depends_on": _lock_requires(pkg)}
                 origin = _lock_origin(pkg)
                 if origin:

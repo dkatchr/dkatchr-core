@@ -24,10 +24,13 @@ emit fine-grained UI events.
 import os
 from typing import Callable
 
-from dkatchr.clients.github import GitHubClient
+from dkatchr.clients.github import GitHubClient, IncompleteTree
+from dkatchr.core.coverage import InventoryCoverage
+from dkatchr.parsers._diagnostics import collect_issues
 from dkatchr.core.inventory import (
     dedupe_inventory,
     propagate_dev_scope,
+    prefer_cargo_lock,
     extract_file_inventory,
     extract_maven_project_inventory,
 )
@@ -103,7 +106,10 @@ class Scanner:
                         continue
                     fh = tar.extractfile(member)
                     if fh is not None:
-                        out[path] = fh.read().decode("utf-8", errors="replace")
+                        try:
+                            out[path] = fh.read().decode("utf-8-sig")
+                        except UnicodeDecodeError:
+                            continue  # retry this member via the contents API
                     if len(out) == len(wanted):
                         break
         except Exception as e:
@@ -137,6 +143,9 @@ class Scanner:
             "inventory":  [],
             "from_cache": False,
             "sha":        None,
+            "tree_complete": False,
+            "unreadable_manifests": [],
+            "unresolved_projects": [],
             "error":      None,
         }
 
@@ -157,17 +166,20 @@ class Scanner:
         try:
             sha = self.github.get_branch_sha(owner, name, branch)
         except Exception as e:
-            log(f"    [!] {full_name}: could not get branch SHA: {e}")
-            result["error"] = str(e)
+            log(f"    [!] {full_name}: could not get branch SHA ({type(e).__name__})")
+            result["error"] = type(e).__name__
             return result
         result["sha"] = sha
 
         # Cache lookup
         inventory: list[dict] | None = None
         if not full_rescan:
-            cached = self.cache.read(owner, name)
-            if cached is not None and self.cache.get_index_sha(full_name) == sha:
-                inventory = cached
+            cached = self.cache.read_entry(owner, name)
+            if (cached and cached.get("sha") == sha and cached["tree_complete"]
+                    and not cached["unreadable_manifests"]
+                    and not any(p["reason"] == "no_resolved_version" for p in cached["unresolved_projects"])):
+                inventory = cached["deps"]
+                result.update(tree_complete=True, unresolved_projects=cached["unresolved_projects"])
                 result["from_cache"] = True
 
         # Cold path — fetch tree + manifests
@@ -176,9 +188,13 @@ class Scanner:
                 on_progress({"phase": "tree_fetch", "full_name": full_name})
             try:
                 tree = self.github.get_repo_tree(owner, name, sha)
+                result["tree_complete"] = True
+            except IncompleteTree as exc:
+                tree = exc.entries
+                repo_log("    [!] GitHub subtree recovery incomplete")
             except Exception as e:
-                log(f"    [!] {full_name}: could not get repo tree: {e}")
-                result["error"] = str(e)
+                log(f"    [!] {full_name}: could not get repo tree ({type(e).__name__})")
+                result["error"] = type(e).__name__
                 return result
 
             # Collect manifest blobs first so we know the total upfront —
@@ -189,6 +205,7 @@ class Scanner:
                 and (manifest_handler(os.path.basename(n.get("path", ""))) is not None
                      or is_runtime_source(n.get("path", "")))
             ]
+            coverage = InventoryCoverage()
             total_manifests = len(manifest_blobs)
             if on_progress:
                 on_progress({"phase": "manifests_found", "full_name": full_name,
@@ -200,45 +217,48 @@ class Scanner:
             # <dependencyManagement>, which a per-file parse can't see.
             poms: dict[str, str] = {}
             # Monorepos: one tarball instead of hundreds of contents-API calls.
-            prefetched = self._manifests_from_tarball(repo, sha, manifest_blobs, on_progress)
+            readable = [n for n in manifest_blobs if os.path.basename(n["path"]) != "bun.lockb"]
+            prefetched = self._manifests_from_tarball(repo, sha, readable, on_progress)
             for i, node in enumerate(manifest_blobs, 1):
-                path = node.get("path", "")
-                try:
-                    content = prefetched.get(path)
-                    if content is None:
-                        content = self.github.fetch_file(owner, name, path, branch)
-                except Exception as e:
-                    log(f"    [!] {full_name}: could not fetch {path}: {e}")
-                    if on_progress and (i % 5 == 0 or i == total_manifests):
-                        on_progress({"phase": "fetching_manifests", "full_name": full_name,
-                                      "fetched": i, "total": total_manifests})
-                    continue
-                if not content:
-                    continue
-
-                if os.path.basename(path) == "pom.xml":
-                    poms[path] = content
-                elif manifest_handler(os.path.basename(path)) is not None:
-                    inventory.extend(extract_file_inventory(path, content))
-                # Language runtimes + container images this file names
-                # (version files, Dockerfiles, compose/k8s/Helm, CI workflows).
-                inventory.extend(extract_runtime_inventory(path, content))
-
-                # Tick every 5 manifests (or at the end). Cheap, keeps UI alive.
+                path = node["path"]
+                filename = os.path.basename(path)
+                if filename == "bun.lockb":
+                    coverage.project(path, "unsupported_binary_lockfile")
+                else:
+                    try:
+                        content = prefetched.get(path)
+                        if content is None:
+                            content = self.github.fetch_file(owner, name, path, sha)
+                        if content is None or (not content and node.get("size", 1) > 0):
+                            raise ValueError("Missing file contents")
+                    except Exception:
+                        coverage.failed(path, "fetch_failed")
+                    else:
+                        with collect_issues() as issues:
+                            if filename == "pom.xml":
+                                poms[path] = content
+                            else:
+                                inventory.extend(extract_file_inventory(path, content))
+                            inventory.extend(extract_runtime_inventory(path, content))
+                        coverage.parsed(path, issues)
                 if on_progress and (i % 5 == 0 or i == total_manifests):
                     on_progress({"phase": "fetching_manifests", "full_name": full_name,
-                                  "fetched": i, "total": total_manifests})
+                                 "fetched": i, "total": total_manifests})
 
             if poms:
                 try:
-                    inventory.extend(extract_maven_project_inventory(poms))
-                except Exception as e:
-                    # Never lose the poms over a resolution bug: fall back to
-                    # the per-file parse.
-                    log(f"    [!] {full_name}: Maven project resolution failed ({e}); parsing poms per file")
+                    inventory.extend(extract_maven_project_inventory(poms, coverage.parsed))
+                except Exception:
+                    # Isolate an invalid effective model from the other poms.
                     for path, content in poms.items():
-                        inventory.extend(extract_file_inventory(path, content))
+                        try:
+                            with collect_issues() as issues:
+                                inventory.extend(extract_file_inventory(path, content))
+                            coverage.parsed(path, issues)
+                        except Exception:
+                            coverage.failed(path, "parse_failed")
 
+            inventory = prefer_cargo_lock(inventory)
             if self.transitive is not None and inventory:
                 from dkatchr.config import TRANSITIVE_MAX_ROOTS_PER_REPO
 
@@ -267,8 +287,11 @@ class Scanner:
             except Exception as e:
                 log(f"    [!] {full_name}: dev-scope propagation failed: {e}")
 
+            fields = coverage.finish(inventory)
+            result.update(fields)
             try:
-                self.cache.write(owner, name, inventory)
+                self.cache.write(owner, name, inventory, sha=sha,
+                                 tree_complete=result["tree_complete"], **fields)
             except Exception as e:
                 log(f"    [!] {full_name}: cache write error: {e}")
 

@@ -1,10 +1,11 @@
 """Maven / Gradle: pom.xml, gradle.lockfile."""
 
+from dkatchr.parsers._diagnostics import collect_issues, malformed, unresolved
 import os
 import re
 import xml.etree.ElementTree as ET
 
-from dkatchr.parsers._common import clean_declared_version, strip_xml_namespace
+from dkatchr.parsers._common import clean_declared_version, declared_dependency, strip_xml_namespace
 
 
 _PROP_RE = re.compile(r"\$\{([^}]+)\}")
@@ -29,6 +30,7 @@ def _read_pom(text: str) -> dict | None:
     try:
         root = ET.fromstring(text)
     except ET.ParseError:
+        malformed()
         return None
     parent = _child(root, "parent")
     par = None
@@ -80,14 +82,18 @@ def _dep_rows(model: dict, props: dict[str, str], managed: dict[tuple, str]) -> 
     for d in model["deps"]:
         gid, aid = _substitute(d["g"], props), _substitute(d["a"], props)
         if not gid or not aid or "${" in gid or "${" in aid:
+            unresolved()
             continue
         ver = _substitute(d["v"], props) if d["v"] else managed.get((gid, aid), "")
-        ver = clean_declared_version(ver)
+        requirement = ver
+        ver = clean_declared_version(requirement.split(",")[0])
         # Still unresolved: the version comes from a parent / BOM outside the
         # repo. A literal "${x}" is not a version — querying it is junk.
         if not ver or "${" in ver:
+            unresolved(f"{gid}:{aid}")
             continue
-        row = {"package": f"{gid}:{aid}", "version": ver, "version_source": "declared"}
+        row = declared_dependency(f"{gid}:{aid}", requirement, ver,
+                                  exact=requirement in (ver, f"[{ver}]") and ver not in ("LATEST", "RELEASE"))
         if (d.get("scope") or "").strip() == "test":
             row["scope"] = "dev"
         rows.append(row)
@@ -127,7 +133,7 @@ def _base_props(model: dict, inherited: dict[str, str]) -> dict[str, str]:
     return props
 
 
-def resolve_maven_project(poms: dict[str, str]) -> dict[str, list[dict]]:
+def resolve_maven_project(poms: dict[str, str], on_issues=None) -> dict[str, list[dict]]:
     """Inventory rows for every pom.xml of ONE repo, resolved against the repo's
     own Maven project structure: each pom inherits its parent's properties and
     <dependencyManagement> (parent found by <relativePath>, default
@@ -140,7 +146,10 @@ def resolve_maven_project(poms: dict[str, str]) -> dict[str, list[dict]]:
     dependencies are skipped rather than reported with a "${...}" version."""
     models = {}
     for path, text in poms.items():
-        m = _read_pom(text)
+        with collect_issues() as issues:
+            m = _read_pom(text)
+        if on_issues:
+            on_issues(path, issues)
         if m is not None:
             models[path] = m
     by_ga = {}
@@ -194,7 +203,10 @@ def resolve_maven_project(poms: dict[str, str]) -> dict[str, list[dict]]:
     out = {}
     for path, model in models.items():
         props, managed = resolve(path)
-        out[path] = _dep_rows(model, props, managed)
+        with collect_issues() as issues:
+            out[path] = _dep_rows(model, props, managed)
+        if on_issues:
+            on_issues(path, issues)
     return out
 
 
@@ -208,13 +220,14 @@ def from_gradle_lockfile(text: str) -> list[dict]:
             continue
         m = re.match(r"^([^:=\s]+):([^:=\s]+):([^=\s]+)=", line)
         if not m:
+            malformed()
             continue
         gid, aid, ver = m.group(1), m.group(2), m.group(3)
         name = f"{gid}:{aid}"
         key = (name, ver)
         if key not in seen:
             seen.add(key)
-            dep = {"package": name, "version": ver, "version_source": "resolved"}
+            dep = {"package": name, "version": ver, "version_source": "resolved", "version_kind": "exact"}
             # Gradle lists the configurations that pulled the module in; only
             # test* configurations means it never reaches the runtime classpath.
             configs = [c for c in line.split("=", 1)[1].split(",") if c.strip()]

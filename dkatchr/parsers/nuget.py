@@ -3,7 +3,8 @@
 import json
 import xml.etree.ElementTree as ET
 
-from dkatchr.parsers._common import clean_declared_version, strip_xml_namespace
+from dkatchr.parsers._diagnostics import malformed, unresolved
+from dkatchr.parsers._common import clean_declared_version, declared_dependency, strip_xml_namespace
 
 
 def from_csproj(text: str) -> list[dict]:
@@ -11,7 +12,7 @@ def from_csproj(text: str) -> list[dict]:
     try:
         root = ET.fromstring(text)
     except ET.ParseError:
-        return []
+        return malformed()
     deps = []
     for elem in root.iter():
         if strip_xml_namespace(elem.tag) != "PackageReference":
@@ -25,9 +26,13 @@ def from_csproj(text: str) -> list[dict]:
                     ver = child.text.strip()
                     break
         if name and ver:
-            cleaned = clean_declared_version(ver)
+            cleaned = clean_declared_version(ver.split(",")[0])
             if cleaned:
-                deps.append({"package": name, "version": cleaned, "version_source": "declared"})
+                deps.append(declared_dependency(name, ver, cleaned, exact=ver == f"[{cleaned}]"))
+            else:
+                unresolved(name)
+        elif name:
+            unresolved(name)
     return deps
 
 
@@ -36,7 +41,7 @@ def from_packages_config(text: str) -> list[dict]:
     try:
         root = ET.fromstring(text)
     except ET.ParseError:
-        return []
+        return malformed()
     deps = []
     for elem in root.iter():
         if strip_xml_namespace(elem.tag) != "package":
@@ -44,7 +49,7 @@ def from_packages_config(text: str) -> list[dict]:
         name = elem.get("id")
         ver  = elem.get("version")
         if name and ver:
-            deps.append({"package": name, "version": ver, "version_source": "declared"})
+            deps.append({"package": name, "version": ver, "version_source": "declared", "version_kind": "exact"})
     return deps
 
 
@@ -53,13 +58,15 @@ def from_packages_lock_json(text: str) -> list[dict]:
     try:
         data = json.loads(text)
     except Exception:
-        return []
+        return malformed()
     deps = []
     seen = set()
     # `depends_on` (dependency-graph reachability): each entry's own
     # `dependencies` map, unioned across target frameworks per package name.
     edges: dict[str, set[str]] = {}
-    for tfm, pkgs in (data.get("dependencies") or {}).items():
+    if not isinstance(data.get("dependencies"), dict):
+        return malformed()
+    for pkgs in data["dependencies"].values():
         if not isinstance(pkgs, dict):
             continue
         for name, meta in pkgs.items():
@@ -74,7 +81,7 @@ def from_packages_lock_json(text: str) -> list[dict]:
                 key = (name, ver)
                 if key not in seen:
                     seen.add(key)
-                    deps.append({"package": name, "version": ver, "version_source": "resolved"})
+                    deps.append({"package": name, "version": ver, "version_source": "resolved", "version_kind": "exact"})
     for dep in deps:
         dep["depends_on"] = sorted(edges.get(dep["package"], set()))
     return deps
@@ -91,9 +98,9 @@ def from_deps_json(text: str) -> list[dict]:
     try:
         data = json.loads(text)
     except Exception:
-        return []
-    if not isinstance(data, dict):
-        return []
+        return malformed()
+    if not isinstance(data, dict) or "libraries" not in data:
+        return malformed()
     libraries = data.get("libraries") or {}
     edges: dict[str, set[str]] = {}
     for target in (data.get("targets") or {}).values():
@@ -114,6 +121,6 @@ def from_deps_json(text: str) -> list[dict]:
         if not name or not ver or (name, ver) in seen:
             continue
         seen.add((name, ver))
-        deps.append({"package": name, "version": ver, "version_source": "resolved",
+        deps.append({"package": name, "version": ver, "version_source": "resolved", "version_kind": "exact",
                      "depends_on": sorted(edges.get(name, set()))})
     return deps

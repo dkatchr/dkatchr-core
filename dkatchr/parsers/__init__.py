@@ -12,7 +12,7 @@ To add a new ecosystem:
 
 import re
 
-from dkatchr.parsers import cargo, composer, go, maven, npm, nuget, pypi, ruby
+from dkatchr.parsers import cargo, composer, go, maven, npm, nuget, pypi, python_locks, ruby
 
 # Exact filename → (ecosystem_label, parser_fn).
 EXACT_MANIFESTS: dict[str, tuple[str, callable]] = {
@@ -21,6 +21,9 @@ EXACT_MANIFESTS: dict[str, tuple[str, callable]] = {
     "package-lock.json":  ("npm",        npm.from_package_lock),
     "yarn.lock":          ("npm",        npm.from_yarn_lock),
     "pnpm-lock.yaml":     ("npm",        npm.from_pnpm_lock),
+    "npm-shrinkwrap.json": ("npm", npm.from_shrinkwrap),
+    "bun.lock":            ("npm", npm.from_bun_lock),
+    "bun.lockb":           ("npm", npm.from_bun_lockb),
     # RubyGems
     "Gemfile":            ("RubyGems",   ruby.from_gemfile),
     "Gemfile.lock":       ("RubyGems",   ruby.from_gemfile_lock),
@@ -37,11 +40,15 @@ EXACT_MANIFESTS: dict[str, tuple[str, callable]] = {
     "setup.py":           ("PyPI",       pypi.from_setup_py),
     "setup.cfg":          ("PyPI",       pypi.from_setup_cfg),
     "pyproject.toml":     ("PyPI",       pypi.from_pyproject_toml),
+    "uv.lock":             ("PyPI", python_locks.from_uv_lock),
+    "pdm.lock":            ("PyPI", python_locks.from_pdm_lock),
+    "pylock.toml":         ("PyPI", python_locks.from_pylock),
     # Go
     "go.mod":             ("Go",         go.from_go_mod),
     "go.sum":             ("Go",         go.from_go_sum),
     # crates.io
     "Cargo.lock":         ("crates.io",  cargo.from_cargo_lock),
+    "Cargo.toml":          ("crates.io", cargo.from_cargo_toml),
     # Composer
     "composer.json":      ("Packagist",  composer.from_composer_json),
     "composer.lock":      ("Packagist",  composer.from_composer_lock),
@@ -58,6 +65,7 @@ SUFFIX_MANIFESTS: list[tuple[str, str, callable]] = [
 # Filename patterns for variants with no fixed name: requirements-dev.txt,
 # requirements_prod.txt, dev-requirements.txt, requirements.in (pip-tools input).
 PATTERN_MANIFESTS: list[tuple[re.Pattern, str, callable]] = [
+    (re.compile(r"^pylock\.[\w.-]+\.toml$"), "PyPI", python_locks.from_pylock),
     (re.compile(r"^(?:[\w.-]+[-_.])?requirements(?:[-_.][\w.-]+)?\.(?:txt|in)$", re.IGNORECASE),
      "PyPI", pypi.from_requirements_txt),
 ]
