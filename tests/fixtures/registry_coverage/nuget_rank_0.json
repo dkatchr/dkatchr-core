@@ -1,0 +1,17 @@
+{
+  "totalHits": 576904,
+  "data": [
+    {
+      "PackageRegistration": {
+        "Id": "Example.Library0",
+        "DownloadCount": 10038357843
+      }
+    },
+    {
+      "PackageRegistration": {
+        "Id": "Example.Library1",
+        "DownloadCount": 8706419311
+      }
+    }
+  ]
+}

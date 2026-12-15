@@ -52,29 +52,13 @@ from dkatchr.config import (
     TRANSITIVE_RPS,
     TRANSITIVE_TIMEOUT,
 )
+from dkatchr.clients.nuget_service import normalize_version as _nuget_normalize
 from dkatchr.logger import log
 
 # Our ecosystem label -> deps.dev system name.
 _DEPS_DEV_SYSTEM = {"Maven": "maven", "PyPI": "pypi", "npm": "npm"}
 # NuGet range "[1.2.3, )" / "[1.2.3]" / "1.2.3" -> inclusive lower bound.
 _NUGET_LOWER = re.compile(r"^\s*\[?\s*([0-9][^,\]\)\s]*)")
-
-
-def _nuget_normalize(version: str) -> str:
-    """NuGet's normalized version string (the flat-container path segment):
-    lowercase, at least three numeric parts, a zero fourth part dropped,
-    build metadata removed. "1.0" -> "1.0.0", "4.0.0.0" -> "4.0.0"."""
-    v = version.strip().lower().split("+", 1)[0]
-    core, sep, pre = v.partition("-")
-    parts = core.split(".")
-    if all(p.isdigit() for p in parts):
-        parts = [str(int(p)) for p in parts]
-        while len(parts) < 3:
-            parts.append("0")
-        if len(parts) == 4 and parts[3] == "0":
-            parts = parts[:3]
-        core = ".".join(parts)
-    return core + (sep + pre if sep else "")
 
 
 class _NotFound(Exception):

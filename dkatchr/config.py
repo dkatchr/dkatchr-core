@@ -237,8 +237,6 @@ DKATCHR_USER_AGENT = os.environ.get(
 # Registry metadata endpoints. `{package}` is substituted (URL-encoded where the
 # name can contain '/': npm scopes, Packagist vendor/name). This is ENDPOINT
 # config, not package knowledge — the "no static data maps" rule doesn't apply.
-# Coverage v1 is npm/PyPI/crates.io/RubyGems/Packagist; Go, Maven and NuGet have
-# different confusion models and are deferred (see CLAUDE.md Known limitations).
 NPM_REGISTRY_META_URL   = "https://registry.npmjs.org/{package}"
 NPM_DOWNLOADS_URL       = "https://api.npmjs.org/downloads/point/last-month/{package}"
 PYPI_META_URL           = "https://pypi.org/pypi/{package}/json"
@@ -247,6 +245,21 @@ RUBYGEMS_META_URL       = "https://rubygems.org/api/v1/gems/{package}.json"
 RUBYGEMS_VERSIONS_URL   = "https://rubygems.org/api/v1/versions/{package}.json"
 PACKAGIST_META_URL      = "https://repo.packagist.org/p2/{package}.json"
 PACKAGIST_DOWNLOADS_URL = "https://packagist.org/packages/{package}.json"
+
+NUGET_SERVICE_INDEX_URL = "https://api.nuget.org/v3/index.json"
+NUGET_SEARCH_PAGE_SIZE = 100
+MAVEN_REPOSITORY_URL = "https://repo1.maven.org/maven2"
+MAVEN_TIMEOUT_BACKOFF = 1.0  # seconds before the single retry
+MAVEN_SEARCH_URL = "https://search.maven.org/solrsearch/select"
+MAVEN_SEARCH_PAGE_SIZE = 200
+GO_PROXY_LIST_URL = "https://proxy.golang.org/{module}/@v/list"
+GO_PROXY_INFO_URL = "https://proxy.golang.org/{module}/@v/{version}.info"
+GO_INDEX_URL = "https://index.golang.org/index"
+GO_INDEX_PAGE_SIZE = 2000
+GO_INDEX_MAX_PAGES = 2
+REGISTRY_META_CACHE_SCHEMA = 2
+MAVEN_META_CACHE_SCHEMA = 3  # existence is confirmed by the repository
+TOP_PACKAGES_CACHE_SCHEMA = 2
 
 # Per-registry request rate caps (requests/second) for the metadata client.
 # crates.io's published crawler policy is a HARD 1 req/s — do not raise it.
@@ -257,10 +270,13 @@ REGISTRY_META_RPS: dict[str, float] = {
     "crates.io": 1.0,   # HARD limit per crates.io policy — never raise
     "RubyGems":  5.0,
     "Packagist": 5.0,
+    "NuGet":     5.0,
+    "Maven":     2.0,
+    "Go":        5.0,
 }
 REGISTRY_META_TIMEOUT = 15  # seconds — per metadata HTTP request
 
-# TTL'd file cache at {CACHE_DIR}/registry_meta/, keyed (ecosystem, name).
+# TTL'd file cache at {CACHE_DIR}/registry_meta/, keyed (ecosystem, name, optional version).
 # Deliberately TTL'd like EPSS/KEV, NOT permanent like the NVD/OSV-verdict
 # caches: a squatted package can appear tomorrow, and a 404 cached as
 # exists=false can become a claimed name. 7 days default, env-tunable.
@@ -317,11 +333,7 @@ PYPI_DEFAULT_INDEX_URL = "https://pypi.org/simple"
 # Top-packages feed endpoints, one per ecosystem. This is ENDPOINT config, not
 # a static package-name map (the "no static data maps" rule) — the actual name
 # lists are ALWAYS fetched from these sources at run time and cached, never
-# vendored into the repo. Coverage matches RegistryMetaClient.SUPPORTED_ECOSYSTEMS
-# (npm/PyPI/crates.io/RubyGems/Packagist): the metadata gate is mandatory and
-# only those five can be gated. Go/Maven have no public download rankings; NuGet
-# HAS a download-rankable search API but RegistryMetaClient can't gate NuGet, so
-# it stays unsupported until that client gains NuGet (see CLAUDE.md).
+# vendored into the repo. Maven and Go currently provide confusion coverage only.
 #
 # PyPI: hugovk/top-pypi-packages — the stable latest-release JSON on the repo's
 #   main branch (~15k names, shape {"rows":[{"project","download_count"}]},
@@ -350,6 +362,16 @@ TOP_PACKAGES_NPM_REGISTRY_URL = "https://registry.npmjs.org/npm-high-impact"
 TOP_PACKAGES_NPM_DATA_URL = (
     "https://cdn.jsdelivr.net/npm/npm-high-impact@{version}/lib/top-download.js"
 )
+
+# Provenance shown to consumers of the ranking feed.
+TOP_PACKAGES_SOURCES = {
+    "npm": TOP_PACKAGES_NPM_REGISTRY_URL,
+    "PyPI": TOP_PACKAGES_PYPI_URL,
+    "crates.io": TOP_PACKAGES_CRATES_URL,
+    "RubyGems": TOP_PACKAGES_RUBYGEMS_URL,
+    "Packagist": TOP_PACKAGES_PACKAGIST_URL,
+    "NuGet": NUGET_SERVICE_INDEX_URL,
+}
 
 # How many top names to rank per ecosystem (the feed is truncated to this).
 TOP_PACKAGES_COUNT = int(os.environ.get("DKATCHR_TOP_PACKAGES_COUNT", "5000"))

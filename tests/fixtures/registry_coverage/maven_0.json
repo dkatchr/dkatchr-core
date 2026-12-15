@@ -1,0 +1,14 @@
+{
+  "response": {
+    "start": 0,
+    "numFound": 2,
+    "docs": [
+      {
+        "g": "org.example",
+        "a": "library",
+        "v": "7.0.0",
+        "timestamp": 1683913265000
+      }
+    ]
+  }
+}

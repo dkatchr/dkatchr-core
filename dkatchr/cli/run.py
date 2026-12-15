@@ -479,8 +479,7 @@ def _confusion_pass(args, per_repo_inventory: dict, writer, totals: dict) -> Non
                 return
             _state["last_emit_at"] = now
             log(f"[confusion] checking candidate {payload.get('current', 0)}"
-                f"/{payload.get('total', 0)} — "
-                f"{payload.get('ecosystem', '')}/{payload.get('package', '')}")
+                f"/{payload.get('total', 0)} ({payload.get('ecosystem', '')})")
 
         result = detect_confusion(
             per_repo_inventory, patterns, client.get_package_meta,
@@ -493,6 +492,8 @@ def _confusion_pass(args, per_repo_inventory: dict, writer, totals: dict) -> Non
         s = result["stats"]
         log(f"[✓] Confusion: {len(rows)} finding(s) — {s['checked']} candidate(s) "
             f"checked, {s['public']} exist publicly"
+            + (f", {s['public_groups_only']} Maven candidate(s) with only a public groupId"
+               if s["public_groups_only"] else "")
             + (f", {s['skipped_unsupported']} skipped (unsupported registry)"
                if s["skipped_unsupported"] else "")
             + (f", {s['skipped_unresolved']} lookup failure(s)"
@@ -551,11 +552,15 @@ def _typosquat_pass(args, per_repo_inventory: dict, writer, totals: dict) -> Non
             log(f"[typosquat] fetching {payload.get('ecosystem', '')} top packages "
                 f"({payload.get('fetched', 0)} so far)")
 
-        top_sets = {
-            eco: top_client.get_top(eco, on_progress=_feed_progress)
-            for eco in present_ecos
-            if eco in top_client.SUPPORTED_ECOSYSTEMS
-        }
+        top_sets = {}
+        for eco in sorted(present_ecos):
+            names, feed = top_client.get_top_with_stats(eco, on_progress=_feed_progress)
+            top_sets[eco] = names
+            if feed["source"]:
+                log(f"[typosquat] {eco} feed: {feed['count']} usable names, source={feed['source']}, "
+                    f"fetched_at={feed['fetched_at']}, stale={feed['stale']}")
+            else:
+                log(f"[typosquat] {eco} has no configured popularity ranking")
 
         lk_state = {"last_emit_at": 0.0}
 
@@ -567,8 +572,7 @@ def _typosquat_pass(args, per_repo_inventory: dict, writer, totals: dict) -> Non
                 return
             _state["last_emit_at"] = now
             log(f"[typosquat] checking candidate {payload.get('current', 0)}"
-                f"/{payload.get('total', 0)} — "
-                f"{payload.get('ecosystem', '')}/{payload.get('package', '')}")
+                f"/{payload.get('total', 0)} ({payload.get('ecosystem', '')})")
 
         result = detect_typosquats(
             per_repo_inventory, top_sets, meta_client.get_package_meta,
@@ -582,6 +586,8 @@ def _typosquat_pass(args, per_repo_inventory: dict, writer, totals: dict) -> Non
         log(f"[✓] Typosquat: {len(rows)} finding(s) — {s['candidates']} candidate(s) "
             f"evaluated, {s['distance_hits']} close-name match(es), {s['public']} "
             f"confirmed on the public registry"
+            + (f", {s['skipped_no_feed']} skipped (unavailable ranking)"
+               if s["skipped_no_feed"] else "")
             + (f", {s['skipped_unsupported']} skipped (unsupported ecosystem)"
                if s["skipped_unsupported"] else "")
             + (f", {s['skipped_unresolved']} lookup failure(s)"

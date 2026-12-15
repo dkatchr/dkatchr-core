@@ -84,14 +84,14 @@ def load_internal_patterns(path: str | None) -> list[dict]:
             patterns.append({"ecosystem": entry["ecosystem"],
                              "pattern": entry["pattern"].strip()})
         else:
-            log(f"[!] Skipping malformed internal-pattern entry: {entry!r}")
+            log("[!] Skipping malformed internal-pattern entry")
     return patterns
 
 
 def _canon_name(ecosystem: str, name: str) -> str:
-    """Candidate identity: PyPI names normalize per PEP 503 (Foo_Bar and
-    foo-bar are the same project); other ecosystems match verbatim."""
-    return normalize_pypi_name(name) if ecosystem == "PyPI" else name
+    if ecosystem == "PyPI":
+        return normalize_pypi_name(name)
+    return name.lower() if ecosystem == "NuGet" else name
 
 
 def _match_pattern(ecosystem: str, canon: str, patterns_for_eco: list[str]) -> str | None:
@@ -99,7 +99,9 @@ def _match_pattern(ecosystem: str, canon: str, patterns_for_eco: list[str]) -> s
     used so matching is deterministic across platforms (fnmatch.fnmatch is
     case-insensitive on macOS/Windows)."""
     for pat in patterns_for_eco:
-        p = normalize_pypi_name(pat) if ecosystem == "PyPI" else pat
+        p = _canon_name(ecosystem, pat)
+        if ecosystem == "Maven" and ":" not in p and fnmatch.fnmatchcase(canon.partition(":")[0], p):
+            return pat
         if fnmatch.fnmatchcase(canon, p):
             return pat
     return None
@@ -136,7 +138,7 @@ def _suspicion_signals(meta: dict, signals: list[str],
         created_dt is not None
         and now - created_dt < timedelta(days=CONFUSION_RECENT_CREATION_DAYS)
     )
-    low = downloads is not None and downloads < CONFUSION_LOW_DOWNLOADS
+    low = downloads < CONFUSION_LOW_DOWNLOADS if downloads is not None else None
     major = _major_version(latest)
     inflated = major is not None and major >= CONFUSION_INFLATED_MAJOR_VERSION
 
@@ -149,6 +151,10 @@ def _suspicion_signals(meta: dict, signals: list[str],
         "inflated_version": inflated,
         "signals":          signals,
     }
+    if "verified" in meta:
+        out["verified"] = meta["verified"]
+    if "group_exists" in meta:
+        out.update(group_exists=meta["group_exists"], artifact_exists=meta["exists"])
     if "S3" in signals:
         out["cross_repo"] = {
             "internal_in": sorted(internal_repos),
@@ -160,6 +166,10 @@ def _suspicion_signals(meta: dict, signals: list[str],
 def _summary(package: str, ecosystem: str, signals: list[str], high: bool,
              matched_pattern: str | None, internal_repos: dict,
              bare_repos: dict, meta: dict) -> str:
+    if ecosystem == "Maven" and not meta["exists"] and meta.get("group_exists"):
+        return (f"Namespace exposure: the internal dependency '{package}' uses groupId "
+                f"'{package.partition(':')[0]}', which publishes other artifacts on Maven Central. "
+                "The exact artifact was absent from Central search.")
     origins = sorted({info["origin"] for info in internal_repos.values()})
     parts = []
     if "S3" in signals:
@@ -182,6 +192,7 @@ def _summary(package: str, ecosystem: str, signals: list[str], high: bool,
         + "; ".join(parts)
         + f" — and the name exists on the public {ecosystem} registry"
         + (f" (latest {latest})" if latest else "")
+        + (" with NuGet-verified prefix ownership" if meta.get("verified") is True else "")
         + "."
     )
 
@@ -253,7 +264,7 @@ def detect_confusion(
             })
 
     stats = {"candidates": 0, "checked": 0, "public": 0, "findings": 0,
-             "skipped_unsupported": 0, "skipped_unresolved": 0}
+             "public_groups_only": 0, "skipped_unsupported": 0, "skipped_unresolved": 0}
 
     # Keep only S1 ∪ S2 ∪ S3 (S3 ⊆ S1 by construction: it needs an internal
     # row). Deterministic order for stable progress + output.
@@ -292,15 +303,18 @@ def detect_confusion(
         if meta is None:
             stats["skipped_unresolved"] += 1
             continue
-        if not meta.get("exists"):
+        if meta.get("exists"):
+            stats["public"] += 1
+        elif eco == "Maven" and meta.get("group_exists") is True:
+            stats["public_groups_only"] += 1
+        else:
             continue
-        stats["public"] += 1
 
         s1 = bool(c["internal_repos"])
         s2 = c["pattern"] is not None
         s3 = bool(c["internal_repos"]) and bool(c["bare_repos"])
         signals = [s for s, fired in (("S1", s1), ("S2", s2), ("S3", s3)) if fired]
-        high = s2 or s3
+        high = meta["exists"] and (s2 or s3)
         severity = "HIGH" if high else "MEDIUM"
         finding_type = "dependency confusion risk" if high else "namespace exposure"
         suspicion = _suspicion_signals(meta, signals, c["internal_repos"],
