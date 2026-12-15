@@ -1,0 +1,20 @@
+{
+  "items": [
+    {
+      "catalogEntry": {
+        "listed": true,
+        "published": "2022-06-14T17:17:14.433+00:00",
+        "version": "6.0.2",
+        "id": "Example.Tools"
+      }
+    },
+    {
+      "catalogEntry": {
+        "listed": true,
+        "published": "2026-12-08T21:08:03.937+00:00",
+        "version": "8.0.1",
+        "id": "Example.Tools"
+      }
+    }
+  ]
+}

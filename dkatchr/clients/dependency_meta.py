@@ -57,16 +57,12 @@ from dkatchr.config import (
     PYPI_PROJECT_JSON_URL,
     PYPI_RELEASE_JSON_URL,
 )
+from dkatchr.clients.go_proxy import escape_go_path as _go_escape
 from dkatchr.logger import log
 
 _MAX_WHEEL_BYTES = 50 * 1024 * 1024
 # Requires-Dist: name [extras] (constraints) ; markers  -> leading name
 _REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
-
-
-def _go_escape(path: str) -> str:
-    """Module-proxy case encoding: 'Azure' -> '!azure'."""
-    return "".join("!" + c.lower() if c.isupper() else c for c in path)
 
 
 def parse_requires_dist(metadata_text: str) -> list[tuple[str, bool]]:

@@ -23,7 +23,7 @@ No CI pipeline changes, no agents, no per-repo setup. Connect a GitHub token, po
 Most free SCA tools stop at "does this version have a CVE." dKatchr adds the layers that actually decide whether you should care:
 
 - **Exploitability, not just severity** - CVSS alone tells you how bad a bug *could* be. EPSS tells you the probability it's *actually* being exploited. CISA KEV tells you it already has been. dKatchr surfaces all three per finding, plus cross-references against ExploitDB and Metasploit for known public exploit code.
-- **Supply-chain attack surface, not just known CVEs** - dependency confusion (an internal package name that also exists, unclaimed, on the public registry) and typosquatting (a close-name lookalike of a popular package) are both live attack vectors with no CVE assigned. dKatchr detects both.
+- **Supply-chain attack surface, not just known CVEs** - dependency confusion (an internal package name that also exists on the public registry) and typosquatting (a close-name lookalike of a popular package) are both live attack vectors with no CVE assigned. dKatchr detects both.
 - **Reachability** - a vulnerable package sitting unused in a lockfile is a different risk than one your code actually imports. Level 1 reachability checks import-presence across the source tree before you spend time triaging.
 - **Attribution** - every finding can be traced back to the commit and author who introduced that dependency line, so "who do I ask about this" isn't a separate investigation.
 
@@ -159,9 +159,30 @@ Supported name fields: `npm_names`, `pypi_names`, `maven_names`, `rubygems_names
 ```json
 [
   { "ecosystem": "npm", "pattern": "@my-org/*" },
-  { "ecosystem": "PyPI", "pattern": "myorg-*" }
+  { "ecosystem": "PyPI", "pattern": "myorg-*" },
+  { "ecosystem": "Maven", "pattern": "org.example.internal" },
+  { "ecosystem": "Go", "pattern": "modules.example/*" }
 ]
 ```
+
+### Public registry coverage
+
+Confusion detection queries dependencies with internal-source or namespace evidence. Enable `--typosquat` to compare registry dependencies with a popularity feed. Each feed reports its usable name count, source, fetch time and staleness. `DKATCHR_TOP_PACKAGES_COUNT` sets the maximum number of names per ecosystem (default 5,000).
+
+| Ecosystem | Confusion check | Typosquat ranking | Download signal |
+|---|---|---|---|
+| npm | Package or scoped name | npm-high-impact, freshness checked | Last month |
+| PyPI | Normalized project name | Top PyPI Packages | Unknown |
+| crates.io | Crate name | crates.io download ranking | Total |
+| RubyGems | Gem name | RubyGems most downloaded (about 50 names) | Total |
+| Packagist | Vendor/package | Packagist popular packages | Total |
+| NuGet | Case-insensitive ID, with verified prefix ownership | NuGet Gallery total downloads | Total |
+| Maven Central | Exact groupId:artifactId and public groupId | Unavailable | Unknown |
+| Go | Exact module path, including vanity domains | Unavailable | Unknown |
+
+NuGet search marks an exact ID as verified when its owner holds the reserved prefix. A verified candidate that shares a NuGet owner with its close-name match is excluded from typosquat alerts. Separately owned lookalikes still go through the metadata check. Internal-name collisions still report this ownership evidence because the scan cannot establish who controls the internal source. NuGet Gallery search supplies the download-ordered pages through the v3 service index. [NuGet search metadata](https://learn.microsoft.com/en-us/nuget/api/search-query-service-resource) · [Gallery search implementation](https://github.com/NuGet/NuGetGallery/blob/main/src/NuGet.Services.SearchService.Core/Controllers/SearchController.cs)
+
+Maven patterns can match either a groupId or a full coordinate. dKatchr checks the artifact’s metadata on Maven Central. If Central’s search service is unavailable, a confirmed artifact still produces a finding with unknown publication dates. When Central lists the group but lacks the exact artifact, dKatchr reports medium-severity namespace exposure. Go checks the public proxy for the declared module path. Both ecosystems have confusion-only coverage. The anonymous deps.dev dependents API accepts individual Maven versions and has no ecosystem ranking or Go dependent counts. [Central search](https://central.sonatype.org/search/rest-api-guide/) · [Go module proxy and index](https://index.golang.org/) · [deps.dev API](https://docs.deps.dev/api/v3alpha/)
 
 ## Configuration
 
@@ -218,7 +239,6 @@ dkatchr/
 - The test suite (`tests/`, run with `PYTHONPATH=. pytest tests`) covers the dependency graph, parser edges, the dependency-metadata and NVD clients; most of `dkatchr/core/` and `dkatchr/parsers/` still has none (contributions welcome - they are pure functions with no I/O).
 - Reachability is import-presence + usage-pattern detection, not full call-graph analysis - it won't catch reflection-based or dynamically-constructed import paths. The dependency graph inherits this: a package loaded by NAME rather than imported (Django `INSTALLED_APPS` strings, pytest plugins, gunicorn worker classes, tools run from npm scripts) is invisible, so what it loads can be missed.
 - Dependency graph: Maven/Gradle are not covered (transitive resolution needs parent POMs and version mediation) - their findings keep plain import presence. sdist-only PyPI releases and private Go modules have unknown edges, and a private git/url dependency's import names can't be resolved from a registry - verdicts touching either become UNKNOWN, never UNUSED. Rust build-dependencies / proc-macros are treated as runtime edges. The graph is name-level (all versions of a package share a node) and keeps optional/extra edges - both over-approximate, never hide a path.
-- Typosquat/confusion registry checks cover npm, PyPI, crates.io, RubyGems, and Packagist. Go, Maven, and NuGet aren't covered yet (different naming/ownership models per ecosystem).
 - PyPI download counts are unavailable upstream (the JSON API's count field is deprecated), so the typosquat metadata gate falls back to creation-date-only on PyPI.
 
 ## Contributing

@@ -1,0 +1,10 @@
+{
+  "items": [
+    {
+      "@id": "https://fixture.invalid/pages/0"
+    },
+    {
+      "@id": "https://fixture.invalid/pages/1"
+    }
+  ]
+}

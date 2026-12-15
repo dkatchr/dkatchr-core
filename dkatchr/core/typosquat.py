@@ -53,11 +53,11 @@ def _normalize_pypi_name(name: str) -> str:
 
 
 def _canon_name(ecosystem: str, name: str) -> str:
-    """Comparison identity: PyPI normalizes per PEP 503, npm lowercases (scoped
+    """Comparison identity: PyPI normalizes per PEP 503, npm and NuGet lowercase (scoped
     @scope/pkg names are compared whole); other ecosystems match verbatim."""
     if ecosystem == "PyPI":
         return _normalize_pypi_name(name)
-    if ecosystem == "npm":
+    if ecosystem in ("npm", "NuGet"):
         return (name or "").lower()
     return name or ""
 
@@ -195,7 +195,7 @@ def detect_typosquats(
             })
 
     stats = {"candidates": 0, "distance_hits": 0, "checked": 0, "public": 0,
-             "findings": 0, "skipped_unsupported": 0, "skipped_unresolved": 0}
+             "findings": 0, "skipped_no_feed": 0, "skipped_unsupported": 0, "skipped_unresolved": 0}
 
     # ---- distance pass: keep only candidates that resemble a top package -----
     # (deterministic order for stable progress + output)
@@ -207,7 +207,7 @@ def detect_typosquats(
             stats["skipped_unsupported"] += 1
             continue
         if eco not in top_index:
-            stats["skipped_unsupported"] += 1
+            stats["skipped_no_feed"] += 1
             continue
         members, by_len = top_index[eco]
         # A name that IS a top package is not a squat of one.
@@ -254,12 +254,20 @@ def detect_typosquats(
         recent = bool(created_dt is not None
                       and now - created_dt < timedelta(days=CONFUSION_RECENT_CREATION_DAYS))
         downloads = meta.get("downloads")
-        low = downloads is not None and downloads < CONFUSION_LOW_DOWNLOADS
+        low = downloads < CONFUSION_LOW_DOWNLOADS if downloads is not None else None
         # The gate: a close name is only a finding when the package ALSO looks
         # freshly-minted or barely-downloaded. A clean-metadata neighbour of a
         # popular package is almost always a legitimate different package.
         if not (recent or low):
             continue
+
+        # Verification applies to the candidate's own prefix. Two similar
+        # IDs may be controlled by different verified publishers.
+        if eco == "NuGet" and meta.get("verified") is True and meta.get("owners"):
+            target = lookup(eco, c["similar_to"])
+            owners = {owner.casefold() for owner in meta["owners"]}
+            if target and owners.intersection(owner.casefold() for owner in target.get("owners") or []):
+                continue
 
         suspicion = {
             "similar_to":      c["similar_to"],
@@ -271,6 +279,8 @@ def detect_typosquats(
             "low_downloads":   low,
             "signals":         ["TYPOSQUAT"],
         }
+        if eco == "NuGet":
+            suspicion["verified"] = meta.get("verified")
         summary = _summary(c["package"], eco, c["similar_to"], c["edit_distance"], meta)
         vuln_id = f"TYPOSQUAT-{eco}-{c['canon']}"
 

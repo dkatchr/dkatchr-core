@@ -10,15 +10,8 @@ logic in dkatchr/core/typosquat.py is pure and receives the fetched sets plus
 an injected registry-metadata lookup (RegistryMetaClient, reused — the typosquat
 pass adds NO second registry client).
 
-Coverage v1: npm, PyPI, crates.io, RubyGems, Packagist — EXACTLY mirroring
-RegistryMetaClient.SUPPORTED_ECOSYSTEMS, because the typosquat pass's metadata
-gate is mandatory and only those five can be gated. Go and Maven have no public
-download rankings anywhere. NuGet's v3 search API CAN rank by totalDownloads,
-but RegistryMetaClient does not cover NuGet, so a NuGet candidate could never
-pass the mandatory metadata gate — NuGet is therefore deferred until that client
-gains NuGet support (see CLAUDE.md). SUPPORTED_ECOSYSTEMS is the source of truth.
-
-Per-ecosystem feed reality (see CLAUDE.md Known limitations):
+Ranking sources:
+  - NuGet: Gallery search from the v3 service index, ordered by total downloads.
   - PyPI: hugovk/top-pypi-packages, ~15k names, already download-ranked.
   - crates.io: official API, download-sorted, paginated — goes through the HARD
     1 req/s TokenBucket + DKATCHR_USER_AGENT (same policy as registry_meta).
@@ -33,7 +26,7 @@ Behavior contract (mirrors KEV/EPSS/registry_meta fail-safe posture):
     ecosystem's typosquat check is skipped). One feed failure never kills a scan.
   - The file cache at {cache_dir}/ is TTL'd (DEFAULT_TOP_PACKAGES_TTL, default
     7 days), NOT permanent: the top-N set shifts over time.
-  - crates.io / Packagist pagination is rate-limited per registry.
+  - Every feed request uses its registry token bucket.
 
 What this module does NOT do: no detection logic, no edit-distance, no DB
 access, NO vendored/committed name lists (the "no static data maps" rule — the
@@ -41,21 +34,26 @@ lists are always fetched + cached). It returns raw ranked names; the core
 normalizes and interprets them.
 """
 
-import json
 import math
 import os
 import re
 import time
 from datetime import datetime, timezone
 from typing import Callable
+from urllib.parse import urlencode
 
 import requests
 
+from dkatchr.clients.nuget_service import NugetServiceIndex
+from dkatchr.clients.registry_cache import read_snapshot, write_snapshot
 from dkatchr.clients.ratelimit import TokenBucket
 from dkatchr.config import (
     DEFAULT_TOP_PACKAGES_TTL,
     DKATCHR_USER_AGENT,
     REGISTRY_META_RPS,
+    NUGET_SEARCH_PAGE_SIZE,
+    TOP_PACKAGES_CACHE_SCHEMA,
+    TOP_PACKAGES_SOURCES,
     TOP_PACKAGES_COUNT,
     TOP_PACKAGES_CRATES_URL,
     TOP_PACKAGES_MAX_AGE_DAYS,
@@ -68,10 +66,6 @@ from dkatchr.config import (
 )
 from dkatchr.logger import log
 
-# Bumped when the cached value shape changes; old files fail validation and are
-# treated as misses (same convention as the other shape-validated caches).
-_CACHE_SCHEMA = 1
-
 # Callback signature: progress({"phase": "top_packages_fetch", "ecosystem",
 # "fetched"}). Emit failures are swallowed — progress must never break the work.
 ProgressCb = Callable[[dict], None] | None
@@ -82,7 +76,7 @@ _NPM_NAME_RE = re.compile(r"'([^']+)'")
 
 
 class TopPackagesClient:
-    SUPPORTED_ECOSYSTEMS = frozenset({"npm", "PyPI", "crates.io", "RubyGems", "Packagist"})
+    SUPPORTED_ECOSYSTEMS = frozenset(TOP_PACKAGES_SOURCES)
 
     def __init__(self, cache_dir: str,
                  ttl_seconds: int = DEFAULT_TOP_PACKAGES_TTL,
@@ -102,37 +96,58 @@ class TopPackagesClient:
         }
         self._session = requests.Session()
         self._session.headers["User-Agent"] = DKATCHR_USER_AGENT
-        self._memo: dict[str, list[str]] = {}
+        self._nuget = NugetServiceIndex()
 
     # ---- public API ---------------------------------------------------------
 
     def get_top(self, ecosystem: str, on_progress: ProgressCb = None) -> list[str]:
-        """Ranked list (highest downloads first) of up to `count` top package
-        names for `ecosystem`, or [] when the ecosystem is unsupported or the
-        feed could not be fetched. Never raises. Memoised for the client's life.
-        """
-        if ecosystem not in self.SUPPORTED_ECOSYSTEMS:
-            return []
-        if ecosystem in self._memo:
-            return self._memo[ecosystem]
-
-        cached = self._cache_read(ecosystem)
-        if cached is not None:
-            self._memo[ecosystem] = cached
-            log(f"[+] top_packages: loaded {len(cached)} {ecosystem} names from cache")
-            return cached
-
-        try:
-            names = self._fetch(ecosystem, on_progress)
-        except Exception as e:
-            log(f"[!] top_packages: {ecosystem} feed failed: {e} — "
-                f"typosquat check skipped for this ecosystem")
-            names = []
-
-        if names:
-            self._cache_write(ecosystem, names)
-        self._memo[ecosystem] = names
+        """Return the ranked names. Existing detection callers consume this list."""
+        names, _ = self.get_top_with_stats(ecosystem, on_progress)
         return names
+
+    def get_top_with_stats(self, ecosystem: str, on_progress: ProgressCb = None) -> tuple[list[str], dict]:
+        """Return usable names and their coverage. fetched_at is Unix time (UTC)."""
+        source = TOP_PACKAGES_SOURCES.get(ecosystem)
+        stats = {"count": 0, "source": source, "fetched_at": None, "stale": False}
+        if not source or self.count <= 0:
+            return [], stats
+        path = os.path.join(self.cache_dir, ecosystem + ".json")
+        cached = read_snapshot(path, TOP_PACKAGES_CACHE_SCHEMA)
+        if (cached and isinstance(cached.get("names"), list)
+                and all(isinstance(n, str) and n for n in cached["names"])
+                and type(cached.get("limit")) is int):
+            stamp = cached["fetched_at"]
+            expired = not 0 <= time.time() - stamp < self.ttl
+            if ecosystem == "npm":
+                expired |= self._npm_stale(cached.get("published"))
+            stats.update(fetched_at=stamp, stale=expired)
+            if not expired and cached["limit"] >= self.count:
+                names = cached["names"][:self.count]
+                return names, {**stats, "count": len(names)}
+
+        published = None
+        try:
+            if ecosystem == "npm":
+                names, published = self._fetch_npm(on_progress)
+            else:
+                names = self._fetch(ecosystem, on_progress)
+        except Exception as exc:
+            log(f"[!] top_packages: {ecosystem} feed failed ({type(exc).__name__})")
+            return [], stats
+        if not names:
+            if ecosystem == "npm" and published is not None and self._npm_stale(published):
+                stats["stale"] = True
+            return [], stats
+        stamp = int(time.time())
+        snapshot = {"schema": TOP_PACKAGES_CACHE_SCHEMA, "limit": self.count,
+                    "names": names, "fetched_at": stamp}
+        if ecosystem == "npm":
+            snapshot["published"] = published
+        try:
+            write_snapshot(path, snapshot)
+        except OSError:
+            log(f"[!] top_packages: {ecosystem} cache write failed")
+        return names, {**stats, "count": len(names), "fetched_at": stamp, "stale": False}
 
     # ---- fetch dispatch -----------------------------------------------------
 
@@ -146,6 +161,8 @@ class TopPackagesClient:
             pass  # progress emit failures must never break the work
 
     def _fetch(self, ecosystem: str, on_progress: ProgressCb) -> list[str]:
+        if ecosystem == "NuGet":
+            return self._fetch_nuget(on_progress)
         if ecosystem == "PyPI":
             return self._fetch_pypi(on_progress)
         if ecosystem == "crates.io":
@@ -154,18 +171,14 @@ class TopPackagesClient:
             return self._fetch_packagist(on_progress)
         if ecosystem == "RubyGems":
             return self._fetch_rubygems(on_progress)
-        if ecosystem == "npm":
-            return self._fetch_npm(on_progress)
         return []
 
-    def _get(self, url: str, ecosystem: str | None = None) -> requests.Response:
-        """Rate-limited GET (bucket applied only for paginated registry feeds)."""
-        if ecosystem and ecosystem in self._buckets:
-            self._buckets[ecosystem].acquire()
+    def _get(self, url: str, ecosystem: str) -> requests.Response:
+        self._buckets[ecosystem].acquire()
         return self._session.get(url, timeout=TOP_PACKAGES_TIMEOUT)
 
     def _fetch_pypi(self, on_progress: ProgressCb) -> list[str]:
-        resp = self._get(TOP_PACKAGES_PYPI_URL)
+        resp = self._get(TOP_PACKAGES_PYPI_URL, "PyPI")
         resp.raise_for_status()
         rows = resp.json().get("rows") or []
         names = [r["project"] for r in rows
@@ -214,7 +227,7 @@ class TopPackagesClient:
         # The "most downloaded" endpoint returns ~top 50 as [[gem_dict, count], …].
         # RubyGems omits a bare `name` here, so derive it from full_name + number
         # ("nokogiri-1.16.0-x86_64-linux" split on "-1.16.0" → "nokogiri").
-        resp = self._get(TOP_PACKAGES_RUBYGEMS_URL)
+        resp = self._get(TOP_PACKAGES_RUBYGEMS_URL, "RubyGems")
         resp.raise_for_status()
         gems = resp.json().get("gems") or []
         names: list[str] = []
@@ -232,29 +245,28 @@ class TopPackagesClient:
         log(f"[+] top_packages: fetched {len(names)} RubyGems names (near-zero coverage by design)")
         return names
 
-    def _fetch_npm(self, on_progress: ProgressCb) -> list[str]:
+    def _fetch_npm(self, on_progress: ProgressCb) -> tuple[list[str], float | None]:
         # No official ranking feed — use npm-high-impact's published download
         # list, but only if it's fresh (freshness-gated per the spec).
-        meta = self._get(TOP_PACKAGES_NPM_REGISTRY_URL).json()
-        latest = ((meta.get("dist-tags") or {}).get("latest"))
+        response = self._get(TOP_PACKAGES_NPM_REGISTRY_URL, "npm")
+        response.raise_for_status()
+        meta = response.json()
+        latest = (meta.get("dist-tags") or {}).get("latest")
         if not latest:
             log("[!] top_packages: npm-high-impact has no latest version — npm skipped")
-            return []
+            return [], None
         times = meta.get("time") or {}
         published = self._parse_iso(times.get(latest) or times.get("modified"))
-        if published is not None:
-            age_days = (datetime.now(timezone.utc) - published).days
-            if age_days > self.max_age_days:
-                log(f"[!] top_packages: npm feed (npm-high-impact@{latest}) is {age_days}d old "
-                    f"(> {self.max_age_days}d) — npm typosquat check skipped")
-                return []
-        # Age unknown (unparseable timestamp) → proceed with the best available.
-        resp = self._get(TOP_PACKAGES_NPM_DATA_URL.format(version=latest))
+        stamp = published.timestamp() if published else None
+        if self._npm_stale(stamp):
+            log("[!] top_packages: npm ranking is outside the freshness window")
+            return [], stamp
+        resp = self._get(TOP_PACKAGES_NPM_DATA_URL.format(version=latest), "npm")
         resp.raise_for_status()
         names = _NPM_NAME_RE.findall(resp.text)[: self.count]
         self._emit(on_progress, "npm", len(names))
         log(f"[+] top_packages: fetched {len(names)} npm names (npm-high-impact@{latest})")
-        return names
+        return names, stamp
 
     @staticmethod
     def _parse_iso(ts: str | None) -> datetime | None:
@@ -266,37 +278,40 @@ class TopPackagesClient:
             return None
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
-    # ---- TTL'd file cache ---------------------------------------------------
+    def _npm_stale(self, published) -> bool:
+        return (not isinstance(published, (int, float))
+                or time.time() - published > self.max_age_days * 86400)
 
-    def _cache_path(self, ecosystem: str) -> str:
-        safe = re.sub(r"[^A-Za-z0-9._-]", "_", ecosystem)
-        return os.path.join(self.cache_dir, f"{safe}.json")
+    def _fetch_nuget(self, on_progress: ProgressCb) -> list[str]:
+        def get(url):
+            return self._get(url, "NuGet")
 
-    def _cache_read(self, ecosystem: str) -> list[str] | None:
-        path = self._cache_path(ecosystem)
-        if not os.path.exists(path):
-            return None
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            return None
-        if (not isinstance(data, dict)
-                or data.get("schema") != _CACHE_SCHEMA
-                or not isinstance(data.get("names"), list)):
-            return None
-        if time.time() - data.get("fetched_at", 0) >= self.ttl:
-            return None
-        return [str(n) for n in data["names"] if n]
-
-    def _cache_write(self, ecosystem: str, names: list[str]) -> None:
-        path = self._cache_path(ecosystem)
-        try:
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"schema": _CACHE_SCHEMA,
-                           "fetched_at": int(time.time()),
-                           "names": names}, f)
-            os.replace(tmp, path)
-        except Exception as e:
-            log(f"[!] top_packages: cache write for {ecosystem}: {e}")
+        # Ordinary SearchQueryService ignores sortBy. The Gallery search
+        # resource in the same v3 index implements totalDownloads-desc.
+        base = self._nuget.resource(get, "SearchGalleryQueryService/3.0.0-rc")
+        downloads_by_id = {}
+        skip = 0
+        while len(downloads_by_id) < self.count:
+            take = min(NUGET_SEARCH_PAGE_SIZE, self.count - len(downloads_by_id))
+            query = urlencode({"sortBy": "totalDownloads-desc", "skip": skip,
+                               "take": take, "semVerLevel": "2.0.0", "prerelease": "true"})
+            response = get(f"{base.rstrip('/')}/search/query?{query}")
+            response.raise_for_status()
+            page = response.json()
+            previous_count = len(downloads_by_id)
+            for row in page["data"]:
+                registration = row["PackageRegistration"]
+                name, downloads = registration["Id"], registration["DownloadCount"]
+                if not isinstance(name, str) or not name or type(downloads) is not int or downloads < 0:
+                    raise ValueError("invalid NuGet download ranking")
+                downloads_by_id[name.lower()] = (name, downloads)
+            self._emit(on_progress, "NuGet", len(downloads_by_id))
+            skip += len(page["data"])
+            if skip >= page["totalHits"]:
+                break
+            if len(downloads_by_id) == previous_count:
+                raise ValueError("incomplete NuGet download ranking")
+        # Downloads can change between page requests. Preserve a unique,
+        # descending ranking for the snapshot returned to this scan.
+        ranked = sorted(downloads_by_id.values(), key=lambda item: item[1], reverse=True)
+        return [name for name, _ in ranked[:self.count]]
