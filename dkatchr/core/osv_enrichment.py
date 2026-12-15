@@ -271,7 +271,10 @@ def osv_enrich(
                 continue
             # Skip declared entry when a resolved pin exists for the same
             # (ecosystem, package) in this repo — prefer the exact version.
+            # Gradle project resolution has already removed declarations
+            # covered by the lock. Other configurations can use another version.
             if (dep.get("version_source") == "declared" and not dep.get("pinned")
+                    and not dep.get("configurations")
                     and (eco, dep["package"], os.path.dirname(dep.get("file", ""))) in resolved_pairs):
                 continue
             unique.add((eco, dep["package"], dep["version"]))

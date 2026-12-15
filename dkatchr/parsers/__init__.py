@@ -12,7 +12,7 @@ To add a new ecosystem:
 
 import re
 
-from dkatchr.parsers import cargo, composer, go, maven, npm, nuget, pypi, python_locks, ruby
+from dkatchr.parsers import cargo, composer, go, gradle, maven, npm, nuget, pypi, python_locks, ruby
 
 # Exact filename → (ecosystem_label, parser_fn).
 EXACT_MANIFESTS: dict[str, tuple[str, callable]] = {
@@ -29,8 +29,11 @@ EXACT_MANIFESTS: dict[str, tuple[str, callable]] = {
     "Gemfile.lock":       ("RubyGems",   ruby.from_gemfile_lock),
     # Maven / Gradle
     "pom.xml":            ("Maven",      maven.from_pom_xml),
-    "gradle.lockfile":    ("Maven",      maven.from_gradle_lockfile),
+    "build.gradle":       ("Maven",      gradle.from_gradle_build),
+    "build.gradle.kts":   ("Maven",      gradle.from_gradle_build),
+    "gradle.lockfile":    ("Maven",      gradle.from_gradle_lockfile),
     # NuGet
+    "project.assets.json": ("NuGet",     nuget.from_project_assets),
     "packages.config":    ("NuGet",      nuget.from_packages_config),
     "packages.lock.json": ("NuGet",      nuget.from_packages_lock_json),
     # PyPI
@@ -96,3 +99,24 @@ ECOSYSTEM_NAME_FIELD: dict[str, str] = {
     "crates.io": "cargo_names",
     "Packagist": "composer_names",
 }
+
+
+def project_format(path: str) -> str | None:
+    """Group project manifests with their supporting files for a single scan."""
+    name = path.rsplit("/", 1)[-1]
+    if name == "pom.xml":
+        return "Maven"
+    if (name in ("build.gradle", "build.gradle.kts", "gradle.lockfile", "gradle.properties",
+                 "settings.gradle", "settings.gradle.kts")
+            or ("/" + path).endswith("/gradle/libs.versions.toml")):
+        return "Gradle"
+    if name in ("go.mod", "go.sum", "go.work"):
+        return "Go"
+    if (name in ("project.assets.json", "packages.lock.json")
+            or name.endswith((".csproj", ".fsproj", ".vbproj", ".props", ".targets"))):
+        return "NuGet"
+    return None
+
+
+def project_ecosystem(fmt):
+    return "Maven" if fmt == "Gradle" else fmt

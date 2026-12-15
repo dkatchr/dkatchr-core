@@ -834,7 +834,7 @@ def _scan_batch(
                 continue
 
             unreadable = len(result["unreadable_manifests"])
-            unresolved = len(result["unresolved_projects"])
+            unresolved = len({p["path"] for p in result["unresolved_projects"]})
             if not result["tree_complete"] or unreadable or unresolved:
                 totals["incomplete"] += 1
                 totals["unreadable"] += unreadable

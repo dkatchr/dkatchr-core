@@ -71,7 +71,15 @@ ATTRIBUTION_CACHE_SCHEMA: int = 1
 # v11: dev scope propagated through yarn.lock / pnpm-lock / Gemfile.lock edges;
 #      Gemfile.lock DEPENDENCIES rows flagged `direct`.
 LOCKFILE_SOURCES = frozenset({"resolved", "lockfile"})
-CACHE_SCHEMA = 15   # Inventory coverage, lockfile formats and version precision
+CACHE_SCHEMA = 17   # selected Go module versions and local replacement coverage
+MAVEN_CENTRAL_URL = "https://repo1.maven.org/maven2/"
+MAVEN_POM_RPS = 5
+MAVEN_POM_TIMEOUT = 15
+MAVEN_POM_MAX_BYTES = 4 * 1024 * 1024
+BUILD_LOOKUP_RETRY_TTL = 3600  # recheck a partial repository inventory after a failed fetch
+BUILD_PROPERTY_MAX_LENGTH = 4096
+MAVEN_POM_MAX_FETCHES = 128  # per repository, across parent and BOM chains
+BUILD_MODEL_MAX_DEPTH = 32
 
 # Bundler group names that mean "not installed in production" — the
 # conventional names (`bundle config set without development test`), not a

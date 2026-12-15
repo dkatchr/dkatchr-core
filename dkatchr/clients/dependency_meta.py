@@ -4,7 +4,7 @@ registry, for manifest formats that record no dependency edges.
 
 WHY: dependency-graph reachability needs edges. Lockfiles carry them
 (`depends_on` on inventory rows); requirements.txt, Pipfile.lock and Go's
-go.mod/go.sum do not. This client fills that gap from the authoritative source
+go.mod does not. This client fills that gap from the authoritative source
 — the registry's own metadata for that exact version — instead of any static
 map ("no static data maps for domain knowledge").
 
@@ -27,8 +27,8 @@ pairs (possibly empty = "known, no dependencies"), or None = UNKNOWN
 (unsupported ecosystem, sdist-only, not found, network failure). Callers must
 never treat None as []. `conditional` marks a requirement that is only
 installed when chosen — a PyPI `extra == …` or environment marker
-(`sys_platform == 'win32'`), and every Go requirement (go.sum lists the whole
-module graph, so a module missing from it is simply not in the build). The
+(`sys_platform == 'win32'`), and every Go requirement (the inventory selects modules from
+go.mod requirements and applies workspace and replacement directives). The
 graph drops a conditional edge whose target is not installed.
 
 Caching: permanent per (ecosystem, package, version) at

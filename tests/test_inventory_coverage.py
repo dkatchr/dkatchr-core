@@ -155,7 +155,12 @@ def test_range_resolution_and_missing_names_are_directory_local(tmp_path):
 
 
 def test_cli_coverage_even_with_zero_csv_rows(tmp_path, monkeypatch):
-    gh = FixtureGitHub({"bun.lockb": b"", "requirements.txt": OSError()})
+    gh = FixtureGitHub({
+        "bun.lockb": b"", "requirements.txt": OSError(),
+        "go.work": "use ./absent\nuse ./another",
+        "lib.csproj": '<Project><ItemGroup><PackageReference Include="First"/>'
+                      '<PackageReference Include="Second"/></ItemGroup></Project>',
+    })
     cache = InventoryCache(str(tmp_path))
     args = SimpleNamespace(workers=1, full_rescan=True, no_runtimes=True, osv=False,
                            no_confusion=True, typosquat=False, reachability=False,
@@ -170,7 +175,7 @@ def test_cli_coverage_even_with_zero_csv_rows(tmp_path, monkeypatch):
     _print_run_footer(args, totals)
     assert csv_rows == []
     assert any("example/fixture: incomplete inventory coverage" in line for line in lines)
-    assert any("incomplete repos=1, unreadable manifests=1, unresolved projects=2" in line for line in lines)
+    assert any("incomplete repos=1, unreadable manifests=1, unresolved projects=4" in line for line in lines)
 
 
 def test_cargo_lock_takes_precedence_only_in_its_own_project(tmp_path):
@@ -197,3 +202,161 @@ def test_versionless_pylock_source_and_unreadable_lock_syntax(tmp_path):
     assert {p["path"] for p in result["unresolved_projects"]} == set(gh.files)
     assert {p["path"] for p in result["unreadable_manifests"]} == {"tool/yarn.lock", "tool/poetry.lock"}
     assert {r["package"]: r["version"] for r in result["inventory"]} == {"vcs-example": "abc", "example": "1.0"}
+
+
+def test_incomplete_tree_keeps_build_diagnostics_and_recovers(tmp_path):
+    from dkatchr.clients.github import IncompleteTree
+
+    class PartialGitHub(FixtureGitHub):
+        complete = False
+
+        def get_repo_tree(self, *args):
+            tree = super().get_repo_tree(*args)
+            if not self.complete:
+                raise IncompleteTree(tree)
+            return tree
+
+    github = PartialGitHub({
+        "build.gradle.kts": "dependencies { implementation(libs.missing) }",
+        "go.work": "use ./missing",
+        "pom.xml": "<project><dependencies><dependency><groupId>fixture</groupId>"
+                   "<artifactId>missing</artifactId></dependency></dependencies></project>",
+        "lib.csproj": "<broken",
+        "Directory.Build.props": OSError(),
+        "uv.lock": '[[package]]\nname="fixture"\nversion="1"\nsource={registry="https://example.invalid"}',
+    })
+    cache = InventoryCache(str(tmp_path))
+    scanner = Scanner(github, cache, {})
+    result = scanner.scan_repo(REPO, "", False)
+    assert not result["tree_complete"]
+    assert [(r["package"], r["version_kind"]) for r in result["inventory"]] == [("fixture", "exact")]
+    assert {(p["path"], p["ecosystem"], p["reason"]) for p in result["unresolved_projects"]} == {
+        ("build.gradle.kts", "Maven", "Unresolved Gradle dependency declaration"),
+        ("go.work", "Go", "Workspace member unavailable"),
+        ("pom.xml", "Maven", "Unresolved dependency version for fixture:missing"),
+        ("lib.csproj", "NuGet", "parse_failed"),
+        ("Directory.Build.props", "NuGet", "fetch_failed"),
+        ("lib.csproj", "NuGet", "MSBuild project or import unavailable"),
+    }
+    assert {p["path"] for p in result["unreadable_manifests"]} == {"lib.csproj", "Directory.Build.props"}
+    entry = cache.read_entry("example", "fixture")
+    assert entry["sha"] == "commit"
+    for key in ("tree_complete", "unreadable_manifests", "unresolved_projects"):
+        assert entry[key] == result[key]
+
+    github.complete = True
+    github.files.update({"build.gradle.kts": "dependencies {}", "go.work": "use ./member",
+                         "member/go.mod": "module fixture.invalid/member", "pom.xml": "<project/>",
+                         "lib.csproj": "<Project/>", "Directory.Build.props": "<Project/>"})
+    recovered = scanner.scan_repo(REPO, "", False)
+    assert recovered["tree_complete"] and not recovered["from_cache"]
+    assert recovered["unreadable_manifests"] == recovered["unresolved_projects"] == []
+    assert scanner.scan_repo(REPO, "", False)["from_cache"]
+
+
+def test_coverage_respects_gradle_configuration_and_nuget_directory(tmp_path):
+    project = '<Project><ItemGroup><PackageReference Include="Fixture"/></ItemGroup></Project>'
+    github = FixtureGitHub({
+        "app/build.gradle": "dependencies { implementation 'fixture:lib:1' }",
+        "app/gradle.lockfile": "fixture:lib:2=testRuntimeClasspath",
+        "one/lib.csproj": project, "two/lib.csproj": project,
+        "one/lib.deps.json": '{"libraries":{"fixture/2":{"type":"package"}}}',
+    })
+    result = Scanner(github, InventoryCache(str(tmp_path)), {}).scan_repo(REPO, "", False)
+    assert [(p["path"], p["reason"]) for p in result["unresolved_projects"]] == [
+        ("app/build.gradle", "no_resolved_version"),
+        ("two/lib.csproj", "Unresolved PackageReference version for Fixture"),
+    ]
+
+
+def test_go_coverage_for_pruned_workspace_and_legacy_module(tmp_path):
+    files = {
+        "go.work": "go 1.23\nuse ./app\nuse ./lib",
+        "app/go.mod": """module fixture.invalid/app
+go 1.17
+require (
+    fixture.invalid/lib v1.0.0
+    fixture.invalid/local v1.1.0
+    fixture.invalid/shared v1.0.0 // indirect
+)
+replace fixture.invalid/local => ../local""",
+        "lib/go.mod": "module fixture.invalid/lib\ngo 1.23\nrequire fixture.invalid/shared v1.4.0",
+        "old/go.mod": "module fixture.invalid/old\ngo 1.16\nrequire fixture.invalid/shared v1.4.0",
+        "old/go.sum": "fixture.invalid/shared v1.4.0 h1:current\nfixture.invalid/extra v1.0.0 h1:stale",
+    }
+    result = Scanner(FixtureGitHub(files), InventoryCache(str(tmp_path)), {}).scan_repo(REPO, "", False)
+    assert result["unresolved_projects"] == [{"path": "old/go.mod", "ecosystem": "Go", "reason": "no_resolved_version"}]
+    deps = {r["package"]: r for r in result["inventory"] if r["ecosystem"] == "Go"}
+    # The Go 1.16 module's go.sum-only module stays visible, with an inferred version.
+    extra = deps.pop("fixture.invalid/extra")
+    assert (extra["version"], extra["version_kind"], extra["file"]) == ("v1.0.0", "inferred", "old/go.mod")
+    assert set(deps) == {"fixture.invalid/shared", "fixture.invalid/local", "fixture.invalid/lib"}
+    shared = deps["fixture.invalid/shared"]
+    assert (shared["version"], shared["version_kind"], shared["version_source"]) == ("v1.4.0", "exact", "resolved")
+    assert shared["file"] in ("app/go.mod", "lib/go.mod")
+    assert deps["fixture.invalid/local"]["origin"] == "path"
+    assert deps["fixture.invalid/lib"]["origin"] == "workspace"
+
+
+def test_nuget_templates_and_restored_sibling_keep_directory_package_sets(tmp_path):
+    files = {
+        "Directory.Packages.props": """<Project><ItemGroup>
+          <PackageVersion Include="Shared" Version="2.0"/>
+        </ItemGroup></Project>""",
+        "templates/Directory.Build.props": """<Project><PropertyGroup>
+          <Preview>1.0.0-pre.3</Preview></PropertyGroup></Project>""",
+        "service/packages.lock.json": """{"dependencies":{"tfm":{
+          "Shared":{"type":"Direct","resolved":"2.0"},
+          "Leaf":{"type":"Transitive","resolved":"3.0"}}}}""",
+        "service/app.csproj": "<Project/>",
+    }
+    for path in ("templates/one/one.csproj", "templates/two/two.csproj"):
+        files[path] = """<Project><ItemGroup>
+          <PackageReference Include="Shared"/>
+          <PackageReference Include="Preview" Version="$(Preview)"/>
+        </ItemGroup></Project>"""
+
+    class Resolver:
+        SUPPORTED_ECOSYSTEMS = {"NuGet"}
+
+        def get_graph(self, ecosystem, package, version):
+            if package == "Shared":
+                return [{"deps": ["Leaf"]}, {"name": "Leaf", "version": "3.0", "deps": []}]
+            return None
+
+    scanner = Scanner(FixtureGitHub(files), InventoryCache(str(tmp_path)), {}, transitive_resolver=Resolver())
+    result = scanner.scan_repo(REPO, "", False)
+    by_file = {}
+    for row in result["inventory"]:
+        for path in row.get("source_files", [row["file"]]):
+            by_file.setdefault(path, set()).add((row["ecosystem"], row["package"], row["version"]))
+    locked = {("NuGet", "Shared", "2.0"), ("NuGet", "Leaf", "3.0")}
+    template = locked | {("NuGet", "Preview", "1.0.0-pre.3")}
+    assert by_file == {"service/packages.lock.json": locked, "templates/one/one.csproj": template,
+                       "templates/two/two.csproj": template}
+    assert len(result["inventory"]) == 3
+    rows = {r["package"]: r for r in result["inventory"]}
+    assert rows["Leaf"]["file"] == "service/packages.lock.json"
+    assert rows["Shared"]["file"].endswith(".csproj")
+    assert rows["Shared"]["version_source"] == rows["Leaf"]["version_source"] == "resolved"
+    assert result["unresolved_projects"] == [
+        {"path": path, "ecosystem": "NuGet", "reason": "no_resolved_version"}
+        for path in ("templates/one/one.csproj", "templates/two/two.csproj")]
+
+
+def test_compose_variants_keep_images_alongside_gradle_inventory(tmp_path):
+    files = {
+        "deploy/docker-compose.tracing.agent.yml": "services:\n  app:\n    image: registry.invalid/agent:1.2",
+        "deploy/docker-compose.storage.yml": "services:\n  db:\n    image: registry.invalid/store:3.4",
+        "gradle.lockfile": "\n".join(f"fixture:library-{n}:1=runtimeClasspath" for n in range(20)),
+    }
+    scanner = Scanner(FixtureGitHub(files), InventoryCache(str(tmp_path)), {})
+    for warm in (False, True):
+        result = scanner.scan_repo(REPO, "", False)
+        assert result["from_cache"] is warm
+        assert len(result["inventory"]) == 22
+        assert [(r["file"], r["package"], r["version"]) for r in result["inventory"]
+                if r["ecosystem"] == "ContainerImage"] == [
+            ("deploy/docker-compose.tracing.agent.yml", "registry.invalid/agent", "1.2"),
+            ("deploy/docker-compose.storage.yml", "registry.invalid/store", "3.4"),
+        ]
