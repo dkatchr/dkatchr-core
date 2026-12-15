@@ -8,3 +8,6 @@ pyahocorasick>=2.0.0
 rapidfuzz>=3.0.0        # Damerau-Levenshtein for typosquat detection; C++-backed, ships manylinux wheels (same posture as pyahocorasick)
 dotnetfile>=0.2.0
 python-dotenv>=1.0.0   # reads GITHUB_TOKEN from .env; not required if you export it directly
+
+tomli>=2; python_version < "3.11"
+PyYAML>=6

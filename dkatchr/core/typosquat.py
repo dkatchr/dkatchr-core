@@ -188,6 +188,8 @@ def detect_typosquats(
             c["repos"].setdefault(repo, {
                 "file":           dep.get("file", ""),
                 "version":        dep.get("version", ""),
+                "version_kind": dep.get("version_kind", ""),
+                "requirement": dep.get("requirement", ""),
                 "version_source": dep.get("version_source", ""),
                 "origin":         dep.get("origin", "registry") or "registry",
             })
@@ -280,6 +282,8 @@ def detect_typosquats(
                 "ecosystem":         eco,
                 "package":           c["package"],
                 "version":           info["version"],
+                "version_kind": info.get("version_kind", ""),
+                "requirement": info.get("requirement", ""),
                 "version_source":    info["version_source"],
                 "origin":            info["origin"],
                 "source":            "TYPOSQUAT",

@@ -50,7 +50,7 @@ RESULT_FIELDS = [
     "scope",
     # Runtime scanning (additive): end-of-life date of the runtime / OS
     # release line ("past" when only flagged without a date), empty otherwise.
-    "eol_date",
+    "eol_date", "version_kind", "requirement",
 ]
 
 
@@ -63,6 +63,8 @@ def empty_row(repo_full_name: str, dep: dict) -> dict:
         "package":        dep["package"],
         "version":        dep["version"],
         "version_source": dep["version_source"],
+        "version_kind":   dep.get("version_kind", ""),
+        "requirement":    dep.get("requirement", ""),
         "origin":         dep.get("origin", "registry"),
         "scope":          dep.get("scope", ""),
         "source":         "",

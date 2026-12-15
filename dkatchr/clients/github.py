@@ -15,8 +15,8 @@ Handles:
     get_branch_sha, get_repo_tree, fetch_file
 """
 
+from collections import deque
 import base64
-import json
 import os
 import time
 from urllib.parse import quote
@@ -55,6 +55,12 @@ def _is_bot_author(handle: str | None, name: str | None) -> bool:
         if p and (p in h or p in n):
             return True
     return False
+
+
+class IncompleteTree(Exception):
+    def __init__(self, entries: list[dict]):
+        super().__init__("GitHub tree recovery incomplete")
+        self.entries = entries
 
 
 class GitHubClient:
@@ -117,11 +123,7 @@ class GitHubClient:
             return resp
 
         if last_resp is not None:
-            log(f"[HTTP {last_resp.status_code}] GET {url}")
-            try:
-                log(json.dumps(last_resp.json())[:400])
-            except Exception:
-                log(last_resp.text[:400])
+            log(f"[HTTP {last_resp.status_code}] GitHub request failed")
             last_resp.raise_for_status()
         raise RuntimeError(f"github_get failed for {url}")
 
@@ -182,17 +184,62 @@ class GitHubClient:
         return data["object"]["sha"]
 
     def get_repo_tree(self, owner: str, repo: str, sha: str) -> list:
-        url  = f"{self.api_base}/repos/{owner}/{repo}/git/trees/{sha}"
-        data = self.get(url, {"recursive": "1"}).json()
-        return data.get("tree", [])
+        base = f"{self.api_base}/repos/{owner}/{repo}/git/trees/"
+        data = self.get(base + sha, {"recursive": "1"}).json()
+        if not isinstance(data["tree"], list):
+            raise ValueError("Invalid GitHub tree response")
+        if data["truncated"] is False:
+            return data["tree"]
+
+        # The root listing was truncated. Fetch each subtree recursively and split only
+        # the subtrees GitHub truncates in turn, so a huge repo costs one request per
+        # oversized directory instead of one per directory. Each immutable tree object
+        # is requested at most once per mode, even if several directories share it.
+        entries = {}
+        root_sha = data.get("sha") or sha
+        pending = deque([("", root_sha, False)])   # (prefix, tree sha, recursive?)
+        listings: dict[tuple[str, bool], tuple[list, bool]] = {}
+        complete = True
+        while pending:
+            prefix, tree_sha, recursive = pending.popleft()
+            key = (tree_sha, recursive)
+            if key not in listings:
+                try:
+                    subtree = self.get(base + tree_sha, {"recursive": "1"} if recursive else None).json()
+                    nodes = subtree["tree"]
+                    if not isinstance(nodes, list):
+                        raise ValueError("Invalid subtree response")
+                    listings[key] = (nodes, subtree["truncated"] is not False)
+                except Exception:
+                    listings[key] = ([], None)
+            nodes, truncated = listings[key]
+            if truncated is None:
+                complete = False
+                continue
+            if recursive and truncated:
+                # This subtree is itself too large: list its own level and recurse below it.
+                pending.append((prefix, tree_sha, False))
+                continue
+            if not recursive and truncated:
+                complete = False
+            for node in nodes:
+                path = prefix + node["path"]
+                entries[path] = {**node, "path": path}
+                if node["type"] == "tree" and not recursive:
+                    pending.append((path + "/", node["sha"], True))
+        if not complete:
+            for node in data["tree"]:
+                entries.setdefault(node["path"], node)
+            raise IncompleteTree(list(entries.values()))
+        return list(entries.values())
 
     def _fetch_blob(self, owner: str, repo: str, blob_sha: str) -> str:
         """Text of a git blob via the Git Data API (files up to 100 MB)."""
         url  = f"{self.api_base}/repos/{owner}/{repo}/git/blobs/{blob_sha}"
         data = self.get(url).json()
-        content = data.get("content", "")
+        content = data["content"]
         if data.get("encoding", "base64") == "base64":
-            return base64.b64decode(content).decode("utf-8", errors="replace")
+            return base64.b64decode(content).decode("utf-8-sig")
         return content
 
     def _decode_contents(self, owner: str, repo: str, path: str, data: dict) -> str:
@@ -202,10 +249,10 @@ class GitHubClient:
         `content` (the file is too large to inline), so a large lockfile used
         to parse as zero rows. Fall back to the blob by its SHA in that case.
         """
-        content  = data.get("content", "")
+        content  = data.get("content")
         encoding = data.get("encoding", "base64")
-        if encoding == "base64" and (content or not data.get("size")):
-            return base64.b64decode(content).decode("utf-8", errors="replace")
+        if encoding == "base64" and isinstance(content, str) and (content or not data.get("size")):
+            return base64.b64decode(content).decode("utf-8-sig")
         if encoding == "none" or (not content and data.get("size")):
             blob_sha = data.get("sha")
             if not blob_sha:
@@ -213,26 +260,19 @@ class GitHubClient:
                                  f"contents API and has no blob sha")
             log(f"    {path}: {data.get('size', '?')} bytes, fetching via the blobs API")
             return self._fetch_blob(owner, repo, blob_sha)
+        if not isinstance(content, str):
+            raise ValueError("Missing file contents")
         return content
 
     def fetch_file(self, owner: str, repo: str, path: str, ref: str) -> str:
-        url  = f"{self.api_base}/repos/{owner}/{repo}/contents/{quote(path, safe='/')}"
-        data = self.get(url, {"ref": ref}).json()
-        if isinstance(data, list):
-            return ""
-        try:
-            return self._decode_contents(owner, repo, path, data)
-        except Exception as e:
-            log(f"[!] fetch_file({owner}/{repo}:{path}) failed: {e}")
-            return ""
+        return self.get_file_contents(owner, repo, path, ref)
 
     # ---- attribution helpers -------------------------------------------
 
     def get_file_contents(self, owner: str, repo: str, path: str, ref: str) -> str:
         """Raw text of a single file at `ref` via the REST contents API.
 
-        Unlike fetch_file (which swallows errors into ""), this is the
-        attribution pass's content fetch: it goes through self.get() (which
+        This content fetch goes through self.get() (which
         acquires a rate-limit token and raises via raise_for_status on a
         non-2xx after the retry budget), then base64-decodes the payload.
         Raises on a directory response or a malformed/undecodable body so the

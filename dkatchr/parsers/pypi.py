@@ -19,6 +19,8 @@ requirements.txt records no index URL — origin-only coverage there.
 import json
 import re
 
+from dkatchr.parsers._diagnostics import malformed, unresolved
+from dkatchr.parsers._common import clean_declared_version, declared_dependency, toml_packages, tomllib
 from dkatchr.config import PYPI_DEFAULT_INDEX_URL
 
 # `#egg=name` fragment on a VCS/archive URL — pip's way of naming a direct ref.
@@ -70,11 +72,13 @@ def from_requirements_txt(text: str) -> list[dict]:
         if line.startswith(("git+", "http://", "https://")):
             egg = _EGG_RE.search(line)
             if not egg:
+                unresolved()
                 continue  # no resolvable name — skip (spec: nameless lines stay skipped)
             deps.append({
                 "package":        egg.group(1),
                 "version":        line,
                 "version_source": "declared",
+                "version_kind":   "declared_minimum",
                 "origin":         _url_origin(line),
             })
             continue
@@ -86,26 +90,30 @@ def from_requirements_txt(text: str) -> list[dict]:
                 "package":        direct.group(1),
                 "version":        url,
                 "version_source": "declared",
+                "version_kind":   "declared_minimum",
                 "origin":         _url_origin(url),
             })
             continue
 
         if editable:
             # Editable local path ("-e ." / "-e ./pkg") — no name to extract.
+            unresolved()
             continue
 
         m = _REQ_RE.match(line)
         if m:
-            dep = {
-                "package":        m.group(1),
-                "version":        m.group(3),
-                "version_source": "declared",
-            }
-            # `==` / `===` is an exact pin: pip installs exactly this version,
-            # so it is queried even when a lockfile nearby resolves another.
-            if m.group(2) in ("==", "==="):
+            requirement = re.split(r";|\s+--|\s+\\", line[m.start(2):], maxsplit=1)[0].strip()
+            exact = bool(re.fullmatch(r"={2,3}\s*[\w.+!-]+", requirement))
+            dep = declared_dependency(m.group(1), requirement, m.group(3), exact=exact)
+            if exact:
                 dep["pinned"] = True
             deps.append(dep)
+        else:
+            name = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?", line.split(";")[0].strip())
+            if name:
+                unresolved(name.group(1))
+            else:
+                malformed()
     return deps
 
 
@@ -113,7 +121,10 @@ def from_pipfile_lock(text: str) -> list[dict]:
     try:
         data = json.loads(text)
     except Exception:
-        return []
+        return malformed()
+
+    if not any(key in data for key in ("_meta", "default", "develop")):
+        return malformed()
 
     # _meta.sources: [{"name": "pypi", "url": "https://pypi.org/simple", ...}].
     # Per-package `index` refs join against this by name. With exactly one
@@ -134,7 +145,7 @@ def from_pipfile_lock(text: str) -> list[dict]:
                 continue
             ver = (meta.get("version") or "").lstrip("=").strip()
             if name and ver:
-                dep = {"package": name, "version": ver, "version_source": "resolved"}
+                dep = {"package": name, "version": ver, "version_source": "resolved", "version_kind": "exact"}
                 resolved_url = sources.get(meta.get("index") or "") or (
                     sole_source_url if "index" not in meta else None)
                 if resolved_url:
@@ -151,94 +162,39 @@ def from_pipfile_lock(text: str) -> list[dict]:
                 continue
             if isinstance(meta.get("git"), str) and meta["git"]:
                 deps.append({"package": name, "version": meta["git"],
-                             "version_source": "resolved", "origin": "git",
+                             "version_source": "resolved", "version_kind": "exact", "origin": "git",
                              "resolved_url": meta["git"]})
             elif isinstance(meta.get("path"), str) and meta["path"]:
                 deps.append({"package": name, "version": meta["path"],
-                             "version_source": "resolved", "origin": "path"})
+                             "version_source": "resolved", "version_kind": "exact", "origin": "path"})
             elif isinstance(meta.get("file"), str) and meta["file"]:
                 deps.append({"package": name, "version": meta["file"],
-                             "version_source": "resolved", "origin": "url",
+                             "version_source": "resolved", "version_kind": "exact", "origin": "url",
                              "resolved_url": meta["file"]})
     return deps
 
 
-# [package.source] sub-table of a poetry.lock [[package]] section — everything
-# between the header and the next [table] header. type/url are its only keys we
-# read (reference/resolved_reference are git bookkeeping).
-_POETRY_SOURCE_RE = re.compile(
-    r"\n\[package\.source\]\s*\n(.*?)(?=\n\[|\Z)", re.DOTALL)
-# [package.dependencies] sub-table: one `name = <spec>` line per dependency
-# (spec may be a string, an inline table, or an array of constraint tables).
-_POETRY_DEPS_RE = re.compile(
-    r"\n\[package\.dependencies\]\s*\n(.*?)(?=\n\[|\Z)", re.DOTALL)
-_POETRY_DEP_NAME_RE = re.compile(r'^"?([A-Za-z0-9][A-Za-z0-9._-]*)"?\s*=', re.MULTILINE)
-
-
 def from_poetry_lock(text: str) -> list[dict]:
-    """Parse [[package]] sections of poetry.lock without a TOML lib.
-
-    name/version are read from the section HEAD (before the first sub-table,
-    where a [package.dependencies] entry named `name`/`version` could otherwise
-    shadow them); the [package.source] sub-table is searched in the full
-    section. Source mapping: absent → default PyPI (materialized as
-    PYPI_DEFAULT_INDEX_URL); legacy → its index URL (public or private — the
-    consumer classifies by host); git → origin "git"; directory/file → origin
-    "path"; url → origin "url".
-    """
     deps = []
-    sections = re.split(r"\n\[\[package\]\]\s*\n", "\n" + text)
-    for section in sections[1:]:
-        head = re.split(r"\n\[\[?", section, maxsplit=1)[0]
-        name_m = re.search(r'^name\s*=\s*"([^"]+)"', head, re.MULTILINE)
-        ver_m  = re.search(r'^version\s*=\s*"([^"]+)"', head, re.MULTILINE)
-        if not (name_m and ver_m):
-            continue
-        dep = {
-            "package":        name_m.group(1),
-            "version":        ver_m.group(1),
-            "version_source": "resolved",
-        }
-        # Edges for dependency-graph reachability. poetry.lock lists every
-        # package's dependencies (incl. optional/extra-gated ones — kept: an
-        # over-approximated edge can only over-flag), so edges are known.
-        # Dev-only packages: poetry < 1.2 wrote `category = "dev"`; lock
-        # format 2.1 writes `groups = [...]` (anything without "main" is not
-        # installed for the main group).
-        cat_m = re.search(r'^category\s*=\s*"([^"]+)"', head, re.MULTILINE)
-        groups_m = re.search(r'^groups\s*=\s*\[([^\]]*)\]', head, re.MULTILINE)
-        if cat_m and cat_m.group(1) == "dev":
-            dep["scope"] = "dev"
-        elif groups_m:
-            groups = re.findall(r'"([^"]+)"', groups_m.group(1))
-            if groups and "main" not in groups:
-                dep["scope"] = "dev"
-        deps_m = _POETRY_DEPS_RE.search(section)
-        dep["depends_on"] = _POETRY_DEP_NAME_RE.findall(deps_m.group(1)) if deps_m else []
-        src_m = _POETRY_SOURCE_RE.search(section)
-        if src_m is None:
-            dep["resolved_url"] = PYPI_DEFAULT_INDEX_URL
+    for pkg in toml_packages(text, "package"):
+        row = {"package": pkg["name"], "version": pkg["version"], "version_source": "resolved",
+               "version_kind": "exact", "depends_on": list(pkg.get("dependencies", {}))}
+        groups = pkg.get("groups")
+        if pkg.get("category") == "dev" or (groups and "main" not in groups):
+            row["scope"] = "dev"
+        source = pkg.get("source")
+        if source is None:
+            row["resolved_url"] = PYPI_DEFAULT_INDEX_URL
         else:
-            block = src_m.group(1)
-            type_m = re.search(r'^type\s*=\s*"([^"]+)"', block, re.MULTILINE)
-            url_m  = re.search(r'^url\s*=\s*"([^"]+)"', block, re.MULTILINE)
-            src_type = type_m.group(1) if type_m else ""
-            src_url  = url_m.group(1) if url_m else ""
-            if src_type == "git":
-                dep["origin"] = "git"
-                if src_url:
-                    dep["resolved_url"] = src_url
-            elif src_type in ("directory", "file"):
-                dep["origin"] = "path"
-            elif src_type == "url":
-                dep["origin"] = "url"
-                if src_url:
-                    dep["resolved_url"] = src_url
-            elif src_url:
-                # "legacy" (an explicit index) — carry its URL; the consumer
-                # decides public vs private by host.
-                dep["resolved_url"] = src_url
-        deps.append(dep)
+            kind = source.get("type")
+            if kind in ("directory", "file"):
+                row["origin"] = "path"
+            else:
+                if kind in ("git", "url"):
+                    row["origin"] = kind
+                if source.get("url"):
+                    row["resolved_url"] = source["url"]
+        deps.append(row)
     return deps
 
 
@@ -265,8 +221,12 @@ def _str_list(node, assigns: dict) -> list[str]:
     if isinstance(node, ast.Name) and node.id in assigns:
         node = assigns[node.id]
     if isinstance(node, (ast.List, ast.Tuple)):
-        return [e.value for e in node.elts
-                if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        values = [e.value for e in node.elts
+                  if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        if len(values) != len(node.elts):
+            unresolved()
+        return values
+    unresolved()
     return []
 
 
@@ -279,7 +239,7 @@ def from_setup_py(text: str) -> list[dict]:
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
-        return []
+        return malformed()
     assigns = {}
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
@@ -314,7 +274,7 @@ def from_setup_cfg(text: str) -> list[dict]:
     try:
         cp.read_string(text)
     except configparser.Error:
-        return []
+        return malformed()
     def lines(section: str, key: str) -> list[str]:
         if not cp.has_option(section, key):
             return []
@@ -328,7 +288,6 @@ def from_setup_cfg(text: str) -> list[dict]:
 
 
 def _poetry_rows(table: dict, scope: str | None = None) -> list[dict]:
-    from dkatchr.parsers._common import clean_declared_version
     rows = []
     for name, spec in (table or {}).items():
         if name.lower() == "python":
@@ -337,7 +296,9 @@ def _poetry_rows(table: dict, scope: str | None = None) -> list[dict]:
             if spec.get("git") or spec.get("path") or spec.get("url"):
                 src = spec.get("git") or spec.get("path") or spec.get("url")
                 origin = "git" if spec.get("git") else "path" if spec.get("path") else "url"
-                row = {"package": name, "version": src, "version_source": "declared", "origin": origin}
+                row = {"package": name, "version": src, "version_source": "declared", "version_kind": "declared_minimum", "origin": origin}
+                if spec.get("version"):
+                    row["requirement"] = spec["version"]
                 if scope:
                     row["scope"] = scope
                 rows.append(row)
@@ -347,8 +308,9 @@ def _poetry_rows(table: dict, scope: str | None = None) -> list[dict]:
             continue
         ver = clean_declared_version(spec.split(",")[0])
         if not ver or ver == "*":
+            unresolved(name)
             continue
-        row = {"package": name, "version": ver, "version_source": "declared"}
+        row = declared_dependency(name, spec, ver, exact=bool(re.fullmatch(r"={0,2}\d+(?:\.\d+)*(?:[abrc.-]+\d+)?(?:\+[\w.-]+)?", spec)))
         if scope:
             row["scope"] = scope
         rows.append(row)
@@ -359,18 +321,15 @@ def from_pyproject_toml(text: str) -> list[dict]:
     """pyproject.toml — PEP 621 [project] dependencies / optional-dependencies,
     PEP 735 [dependency-groups] (dev scope), and Poetry's
     [tool.poetry.dependencies] / [tool.poetry.group.*.dependencies] /
-    [tool.poetry.dev-dependencies]. Needs tomllib (Python 3.11+); on 3.10 the
-    file is skipped."""
-    try:
-        import tomllib
-    except ImportError:  # Python 3.10
-        return []
+    [tool.poetry.dev-dependencies]."""
     try:
         data = tomllib.loads(text)
     except Exception:
-        return []
+        return malformed()
     deps: list[dict] = []
     project = data.get("project") or {}
+    if "dependencies" in project.get("dynamic", []):
+        unresolved()
     deps += _pep508_rows(project.get("dependencies") or [])
     for extra in (project.get("optional-dependencies") or {}).values():
         deps += _pep508_rows(extra or [])

@@ -101,7 +101,7 @@ def run_cli(args) -> None:
         log("[!] tqdm not installed — progress bar disabled. `pip install tqdm` for a real bar.")
 
     # ---- run ------------------------------------------------------------
-    totals = {"repos": 0, "rule_hits": 0, "rule_vuln": 0, "osv_hits": 0, "kev_hits": 0,
+    totals = {"incomplete": 0, "unreadable": 0, "unresolved": 0, "repos": 0, "rule_hits": 0, "rule_vuln": 0, "osv_hits": 0, "kev_hits": 0,
               "fix_available_hits": 0, "exploitdb_hits": 0, "metasploit_hits": 0,
               "exploit_hits": 0, "confusion_hits": 0, "typosquat_hits": 0}
     inventory_lock = threading.Lock()
@@ -443,6 +443,8 @@ def _confusion_csv_row(f: dict) -> dict:
         "ecosystem":      f.get("ecosystem", ""),
         "package":        f.get("package", ""),
         "version":        f.get("version", ""),
+        "version_kind": f.get("version_kind", ""),
+        "requirement": f.get("requirement", ""),
         "version_source": f.get("version_source", ""),
         "origin":         f.get("origin", "registry"),
     })
@@ -507,6 +509,8 @@ def _typosquat_csv_row(f: dict) -> dict:
         "ecosystem":      f.get("ecosystem", ""),
         "package":        f.get("package", ""),
         "version":        f.get("version", ""),
+        "version_kind": f.get("version_kind", ""),
+        "requirement": f.get("requirement", ""),
         "version_source": f.get("version_source", ""),
         "origin":         f.get("origin", "registry"),
     })
@@ -719,6 +723,8 @@ def _print_run_header(repo_specs: list[str], orgs: list[str], rules: dict, args)
 
 def _print_run_footer(args, totals: dict) -> None:
     log(f"\n[✓] Done. repos={totals['repos']}")
+    log(f"    Inventory coverage: incomplete repos={totals['incomplete']}, "
+        f"unreadable manifests={totals['unreadable']}, unresolved projects={totals['unresolved']}")
     log(f"    Rule rows: {totals['rule_hits']} (vulnerable: {totals['rule_vuln']})")
     if args.osv:
         log(f"    OSV rows:  {totals['osv_hits']}")
@@ -816,10 +822,20 @@ def _scan_batch(
             full_name = futures[fut]
             try:
                 result = fut.result()
-            except Exception as e:
-                log(f"[!] {full_name}: worker crashed: {e}")
+            except Exception:
+                totals["incomplete"] += 1
+                log(f"[!] {full_name}: incomplete inventory coverage (worker failed)")
                 continue
 
+            unreadable = len(result["unreadable_manifests"])
+            unresolved = len(result["unresolved_projects"])
+            if not result["tree_complete"] or unreadable or unresolved:
+                totals["incomplete"] += 1
+                totals["unreadable"] += unreadable
+                totals["unresolved"] += unresolved
+                tree_status = "complete" if result["tree_complete"] else "incomplete"
+                log(f"[!] {full_name}: incomplete inventory coverage (tree {tree_status}, "
+                    f"{unreadable} unreadable manifests, {unresolved} unresolved projects)")
             if result["skipped"] or result.get("error"):
                 if bar:
                     bar.set_postfix(rule_hits=totals["rule_hits"], vuln=totals["rule_vuln"], inv=batch_inv)

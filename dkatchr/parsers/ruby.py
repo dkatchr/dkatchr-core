@@ -15,8 +15,9 @@ lockfiles) is ambiguous per spec — no resolved_url is attributed there.
 
 import re
 
+from dkatchr.parsers._diagnostics import malformed, unresolved
 from dkatchr.config import GEMFILE_DEV_GROUPS
-from dkatchr.parsers._common import clean_declared_version
+from dkatchr.parsers._common import clean_declared_version, declared_dependency
 
 # `gem 'name'` line with everything after the name captured for option scanning.
 _GEM_LINE = re.compile(r"""^\s*gem\s+["']([^"']+)["'](.*)$""", re.MULTILINE)
@@ -89,15 +90,19 @@ def from_gemfile(text: str) -> list[dict]:
         line_no = text.count("\n", 0, m.start())
         inline = _INLINE_GROUP.search(rest)
         is_dev = _is_dev_groups(inline.group(1)) if inline else line_no in dev_lines
-        if origin:
-            # No version requirement needed for path/git gems — the source
-            # spec stands in when no version was declared.
-            dep = {"package": name, "version": ver or spec,
-                   "version_source": "declared", "origin": origin}
-        elif name and ver:
-            dep = {"package": name, "version": ver, "version_source": "declared"}
-        else:
+        if not ver and not origin:
+            unresolved(name)
             continue
+        requirements = []
+        while ver_m:
+            requirements.append(ver_m.group(1))
+            rest = rest[ver_m.end():]
+            ver_m = _VER_ARG.match(rest)
+        raw = ", ".join(requirements) or spec
+        dep = declared_dependency(name, raw, ver or spec,
+                                  exact=bool(re.fullmatch(r"=?\s*\d[\w.+-]*", raw)))
+        if origin:
+            dep["origin"] = origin
         if is_dev:
             dep["scope"] = "dev"
         deps.append(dep)
@@ -192,13 +197,17 @@ def from_gemfile_lock(text: str) -> list[dict]:
         if key in seen:
             continue
         seen.add(key)
-        dep = {"package": name, "version": ver, "version_source": "resolved"}
+        dep = {"package": name, "version": ver, "version_source": "resolved", "version_kind": "exact"}
         origin = _SECTION_ORIGIN.get(section or "")
         if origin:
             dep["origin"] = origin
         if len(remotes) == 1:
             dep["resolved_url"] = remotes[0]
         deps.append(dep)
+    if not deps and not re.search(r"^(?:GEM|GIT|PATH|DEPENDENCIES)$", text, re.M):
+        return malformed()
+    for name in direct - {r["package"] for r in deps}:
+        unresolved(name)
     for dep in deps:
         dep["depends_on"] = sorted(edges.get(dep["package"], set()))
         if dep["package"] in direct:

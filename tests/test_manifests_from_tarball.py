@@ -49,13 +49,13 @@ class _GitHub:
 
 
 class _Cache:
-    def read(self, *a):
+    def read_entry(self, *a):
         return None
 
     def get_index_sha(self, *a):
         return None
 
-    def write(self, *a):
+    def write(self, *a, **kwargs):
         pass
 
 

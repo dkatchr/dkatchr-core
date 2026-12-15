@@ -38,7 +38,7 @@ Most free SCA tools stop at "does this version have a CVE." dKatchr adds the lay
 - **Dependency confusion detection** - flags internal-looking package names (path/git/workspace dependencies, declared internal namespace patterns, or cross-repo mismatches) that also resolve on a public registry. On by default.
 - **Typosquatting detection** - Damerau-Levenshtein distance against per-ecosystem top-package lists, gated by a mandatory registry-metadata check (recent creation / low downloads) to suppress false positives. Opt-in (fetches large feed data).
 - **Level 1 reachability** - Aho-Corasick grep across a streamed repo tarball for import statements and ecosystem-idiomatic usage patterns (e.g. Bundler autoload conventions, `Rails::`, `JSON.parse`), so you know a flagged package is actually imported somewhere.
-- **Dependency-graph (transitive) reachability** - a vulnerable package your code never imports can still be loaded by one it does (`certifi` via `requests`). With `--reachability`, dKatchr builds each repo's dependency graph from lockfile edges (poetry.lock, Cargo.lock, package-lock.json, yarn.lock, pnpm-lock.yaml, Gemfile.lock, composer.lock, packages.lock.json) and, for formats with no edges (requirements.txt incl. `pip freeze` output, Pipfile.lock, go.mod/go.sum), from registry metadata (PyPI wheel METADATA via PEP 658, the Go module proxy). A finding is REACHABLE when an imported package reaches it (the shortest chain lands in the `reachability_path` CSV column, e.g. `certifi <- requests`), UNUSED only when the graph *proves* nothing imported can load it, and UNKNOWN when edges or import checks are missing. Disable with `--no-dependency-graph`.
+- **Dependency-graph (transitive) reachability** - a vulnerable package your code never imports can still be loaded by one it does (`certifi` via `requests`). With `--reachability`, dKatchr builds each repo's dependency graph from recorded lockfile edges (including uv, PDM, pylock, Bun, npm shrinkwrap, Poetry, Cargo, npm, Yarn, pnpm, Bundler, Composer and NuGet) and, for formats with no edges (requirements.txt incl. `pip freeze` output, Pipfile.lock, go.mod/go.sum), from registry metadata (PyPI wheel METADATA via PEP 658, the Go module proxy). A finding is REACHABLE when an imported package reaches it (the shortest chain lands in the `reachability_path` CSV column, e.g. `certifi <- requests`), UNUSED only when the graph *proves* nothing imported can load it, and UNKNOWN when edges or import checks are missing. Disable with `--no-dependency-graph`.
 - **Language runtimes & base images** - finds the runtimes your code runs on (Ruby, Node, Python, Go, Java, .NET, PHP, Rust, Elixir, Erlang) in version files (`.ruby-version`, `.nvmrc`, `.tool-versions`, `go.mod`, `global.json`, ...), Dockerfiles (multi-stage, `ARG`), docker-compose, Kubernetes/Helm and CI workflows, resolves floating public image tags (`FROM ruby:3.2` -> the 3.2.x it ships today), and reports runtime CVEs merged from OSV + the official CVE list (CVE.org) + NVD, plus end-of-life release lines (endoflife.date). Imprecise versions (`go 1.20` in go.mod, Java `11`, `node 18`) report only the CVEs no patch on that release line fixes (plus end of life); exact versions report every CVE. On by default; `--no-runtimes` disables, `--no-cve-list` skips the one-time ~640 MB CVE list download.
 - **Commit attribution ("Introduced By")** - one git-blame call per unique manifest file (GraphQL, cached by branch SHA) resolves each finding to the commit and author that introduced it.
 - **SHA-keyed caching everywhere** - inventory, reachability, and attribution are all cached per repo branch SHA, so re-scanning an unchanged branch costs nothing.
@@ -49,15 +49,19 @@ Most free SCA tools stop at "does this version have a CVE." dKatchr adds the lay
 
 | Ecosystem | Files |
 |---|---|
-| npm | `package.json`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml` |
-| PyPI | `requirements.txt`, `Pipfile.lock`, `poetry.lock` |
+| npm | `package.json`, `package-lock.json` and `npm-shrinkwrap.json` (v1–v3), `bun.lock` (text), `yarn.lock` (Classic and Berry), `pnpm-lock.yaml` (v5, v6, v9) |
+| PyPI | `requirements.txt` and requirements-file variants, `setup.py`, `setup.cfg`, `pyproject.toml`, `Pipfile.lock`, `poetry.lock`, `uv.lock`, `pdm.lock`, `pylock.toml` and named `pylock.*.toml` files |
 | Maven | `pom.xml`, `gradle.lockfile` |
 | RubyGems | `Gemfile`, `Gemfile.lock` |
 | Go | `go.mod`, `go.sum` |
-| NuGet | `packages.config`, `packages.lock.json`, `*.csproj`, `*.fsproj`, `*.vbproj` |
-| crates.io | `Cargo.lock` |
+| NuGet | `packages.config`, `packages.lock.json`, `*.csproj`, `*.fsproj`, `*.vbproj`, `*.deps.json` |
+| crates.io | `Cargo.lock`, `Cargo.toml` declarations |
 | Packagist (PHP) | `composer.json`, `composer.lock` |
 | Runtimes & images | `.ruby-version`, `.nvmrc`, `.node-version`, `.python-version`, `.tool-versions`, `.java-version`, `.sdkmanrc`, `global.json`, `rust-toolchain(.toml)`, `mix.exs`, runtime fields of `go.mod` / `package.json` / `Gemfile` / `composer.json` / `pyproject.toml` / `pom.xml` / `build.gradle` / `*.csproj`, `Dockerfile*`, `docker-compose*.yml`, Kubernetes / Helm YAML, `.github/workflows/*.yml` |
+
+The CLI warns for each repository with incomplete inventory coverage and prints totals even when the findings CSV is empty. If GitHub truncates a recursive tree, dKatchr walks the subtrees at the scanned commit. A failed subtree or manifest read leaves the available inventory usable and triggers a fresh scan at the next run. Binary `bun.lockb` appears as an unresolved project. Committing Bun’s text lockfile enables exact package inventory.
+
+Inventory and finding rows carry `version_kind`. A pin or lockfile entry is `exact`, a declaration reduced to a version candidate is `declared_minimum`, and a transitive resolver result is `inferred`. The `requirement` field preserves the declaration’s version constraint, including its operators.
 
 ## Install
 
