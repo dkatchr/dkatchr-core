@@ -9,10 +9,9 @@ formatting. The old name 'output.py' hid that.
 import os
 
 from dkatchr.config import LOCKFILE_SOURCES
-
-from dkatchr.parsers import manifest_handler
+from dkatchr.parsers import manifest_handler, project_ecosystem
 from dkatchr.parsers._common import mark_dev_closure
-from dkatchr.parsers._diagnostics import malformed
+from dkatchr.parsers._diagnostics import malformed, report_issue
 
 
 def extract_file_inventory(file_path: str, content: str) -> list[dict]:
@@ -33,16 +32,44 @@ def extract_file_inventory(file_path: str, content: str) -> list[dict]:
         return malformed()
 
 
-def extract_maven_project_inventory(poms: dict[str, str], on_issues=None) -> list[dict]:
+def extract_maven_project_inventory(poms: dict[str, str], on_issues=None, *, get_pom=None) -> list[dict]:
     """Inventory rows for all of a repo's pom.xml files at once, so each pom
-    inherits properties and managed versions from its in-repo parents and
+    inherits properties and managed versions from its available parents and
     BOMs (see dkatchr.parsers.maven.resolve_maven_project). The per-file
     extract_file_inventory() path stays for callers that see one pom at a time
     (the historical walk)."""
     from dkatchr.parsers.maven import resolve_maven_project
     rows: list[dict] = []
-    for path, deps in resolve_maven_project(poms, on_issues).items():
+    for path, deps in resolve_maven_project(poms, on_issues, get_pom=get_pom).items():
         rows.extend(_to_row(path, "Maven", dep) for dep in deps)
+    return rows
+
+
+def extract_project_inventory(projects, get_pom, issues, on_progress=None):
+    """Resolve each build format against the files of the current repository."""
+    from dkatchr.parsers.go import resolve_go_project
+    from dkatchr.parsers.gradle import resolve_gradle_project
+    from dkatchr.parsers.maven import resolve_maven_project
+    from dkatchr.parsers.nuget import resolve_nuget_project
+    resolvers = {"Maven": resolve_maven_project, "Gradle": resolve_gradle_project,
+                 "NuGet": resolve_nuget_project, "Go": resolve_go_project}
+    rows = []
+    for fmt, files in projects.items():
+        if on_progress:
+            on_progress({"phase": "resolving_projects", "format": fmt, "total": len(files)})
+        ecosystem = project_ecosystem(fmt)
+        resolver = resolvers[fmt]
+        try:
+            kwargs = {"get_pom": get_pom} if fmt == "Maven" else {}
+            resolved = resolver(files, issues, **kwargs)
+        except Exception:
+            for path, content in files.items():
+                report_issue(issues, path, ecosystem, "Project resolution failed", invalid=True)
+                if fmt == "Maven":
+                    rows.extend(extract_file_inventory(path, content))
+            continue
+        for path, deps in resolved.items():
+            rows.extend(_to_row(path, ecosystem, dep) for dep in deps)
     return rows
 
 
@@ -64,8 +91,10 @@ def _to_row(file_path: str, ecosystem: str, dep: dict) -> dict:
     # only when the format records one (absent = no signal, deliberately
     # NOT materialized: absence must never read as public or private).
     # Consumed by the Dependency Confusion Exposure audit check.
-    if "requirement" in dep:
-        row["requirement"] = dep["requirement"]
+    for key in ("requirement", "configurations", "indirect", "origin_path", "replaces",
+                "checksum_confirmed", "retracted"):
+        if key in dep:
+            row[key] = dep[key]
     if dep.get("resolved_url"):
         row["resolved_url"] = dep["resolved_url"]
     # Dependency edges (names this package depends on), for the
@@ -140,85 +169,88 @@ def prefer_cargo_lock(inventory: list[dict]) -> list[dict]:
             or (os.path.dirname(r["file"]), r["package"]) not in locked]
 
 
+def _attribution_priority(row: dict) -> int:
+    """Prefer a manifest declaration, then a restored graph, then a resolver inference."""
+    source = row.get("version_source")
+    if row.get("ecosystem") == "Go" and source == "resolved":
+        # The go.mod itself records the selected version.
+        return -1
+    if source == "transitive":
+        return 2
+    return 1 if source in LOCKFILE_SOURCES else 0
+
+
 def dedupe_inventory(inventory: list[dict]) -> list[dict]:
     """
     Collapse duplicate dependencies to one row each.
 
-    The dedup key is (ecosystem, package, version) — deliberately NOT including
-    `file`. The SAME exact (eco, package, version) can legitimately appear in two
-    files of one repo: Go pins exact versions in BOTH go.mod (version_source
-    "declared") and go.sum ("resolved"), so keying on file would inventory — and
-    report — the dep twice (one row per file → duplicate OSV findings). It also
-    still collapses a dep listed in multiple sections of one manifest (e.g.
-    dependencies + devDependencies in package.json).
-
-    When the same (eco, package, version) appears as both a declared and a
-    resolved entry, the DECLARED one wins. The version is identical in that case,
-    so this is purely about which file/source label is kept — and the declared
-    manifest (e.g. go.mod over go.sum) is the better one: it's the human-facing
-    file, so the "Introduced By" git-blame attributes to whoever ADDED the
-    dependency, not whoever last regenerated the lockfile's checksums (go.sum
-    churns on every `go mod tidy`/build and is often rewritten by a tidy/bot
-    commit). The surviving row is marked version_source "resolved" — a lockfile
-    pinned that exact version, and osv_enrich only trusts resolved rows when the
-    package has other resolved versions in the repo.
-
-    npm / RubyGems are unaffected: their declared entry is a semver RANGE, so its
-    version differs from the resolved pin → the two are NOT collapsed (and the
-    declared range yields no OSV rows anyway, since osv_enrich only queries the
-    resolved version). Transitive deps that exist only in a lockfile keep their
-    single entry.
+    Keep the declaring manifest for attribution and merge evidence from lock
+    rows for the same version. Go workspace and path replacements describe a
+    different source tree from the registry package of the same name/version.
 
     MOVED FROM: dkatchr/scanner.py (was _dedupe_inventory).
     WHY: It's a pure inventory operation, reusable outside scan_repo.
     """
-    best: dict[tuple, dict] = {}
-    order: list[tuple] = []
+    groups: dict[tuple, list[dict]] = {}
     for dep in inventory:
-        key = (dep.get("ecosystem", ""), dep.get("package", ""),
-               dep.get("version", ""))
-        existing = best.get(key)
-        if existing is None:
-            best[key] = dep
-            order.append(key)
+        key = (dep.get("ecosystem", ""), dep.get("package", ""), dep.get("version", ""))
+        if dep.get("ecosystem") == "Go":
+            key += (dep.get("origin", "registry"), dep.get("origin_path"), dep.get("replaces"))
+        groups.setdefault(key, []).append(dep)
+
+    rows = []
+    for group in groups.values():
+        if len(group) == 1:
+            rows.append(group[0])
             continue
-        if (existing.get("version_source") in LOCKFILE_SOURCES
-                and dep.get("version_source") not in LOCKFILE_SOURCES):
-            # We kept a resolved (lockfile) entry, but this one is declared
-            # (manifest) for the same exact version — prefer the declared
-            # manifest so blame lands on the file where the dep was added.
-            best[key] = dep
-            kept, other = dep, existing
-        else:
-            kept, other = existing, dep
-        # A lockfile pinned this exact version, so it IS resolved, even when
-        # the declared row (kept above for blame) is the one that survives.
-        # Leaving it "declared" made osv_enrich skip the version whenever the
-        # package had other resolved versions in the repo (^4.1.0 + a lockfile
-        # 4.1.0 alongside 3.14.1 elsewhere -> 4.1.0 was never queried).
-        sources = {kept.get("version_source"), other.get("version_source")}
-        if sources & LOCKFILE_SOURCES:
-            kept["version_source"] = "lockfile" if "lockfile" in sources else "resolved"
-            kept["version_kind"] = "exact"
-        elif other.get("version_kind") == "exact":
-            kept["version_kind"] = "exact"
-        for field in ("resolved_url", "requirement"):
-            if field in other:
-                kept.setdefault(field, other[field])
-        # Dev-only survives a merge only when BOTH rows say so: one runtime
-        # occurrence makes the package part of the shipped product.
-        if not (kept.get("scope") == "dev" and other.get("scope") == "dev"):
-            kept.pop("scope", None)
-        # OR-merge internality: if EITHER merged row carried a non-registry
-        # origin, the surviving row keeps it. A dep that is path/git/workspace
-        # in one manifest is internal, period — the registry-shaped duplicate
-        # must not wash that signal out of the confusion pass.
-        if (kept.get("origin", "registry") == "registry"
-                and other.get("origin", "registry") != "registry"):
-            kept["origin"] = other["origin"]
-        # Edges: a lockfile row knows them, a manifest row doesn't. The same
-        # (eco, package, version) has the same dependencies wherever it is
-        # recorded, so known-from-either wins and both edge lists union.
-        if "depends_on" in other:
-            kept["depends_on"] = sorted(set(kept.get("depends_on", [])) | set(other["depends_on"]))
-    return [best[k] for k in order]
+        primary = min(group, key=_attribution_priority)
+        kept = primary.copy()
+        if kept.get("ecosystem") == "NuGet":
+            paths = {path for dep in group for path in dep.get("source_files", [dep["file"]])}
+            if len(paths) > 1:
+                kept["source_files"] = sorted(paths)
+        for other in group:
+            if other is not primary:
+                _merge_evidence(kept, other)
+        rows.append(kept)
+    return rows
+
+
+def _merge_evidence(kept: dict, other: dict) -> None:
+    # A lockfile pinned this exact version, so it IS resolved, even when
+    # the declared row (kept above for blame) is the one that survives.
+    # Leaving it "declared" made osv_enrich skip the version whenever the
+    # package had other resolved versions in the repo (^4.1.0 + a lockfile
+    # 4.1.0 alongside 3.14.1 elsewhere -> 4.1.0 was never queried).
+    sources = {kept.get("version_source"), other.get("version_source")}
+    if sources & LOCKFILE_SOURCES:
+        kept["version_source"] = "lockfile" if "lockfile" in sources else "resolved"
+        kept["version_kind"] = "exact"
+    elif other.get("version_kind") == "exact":
+        kept["version_kind"] = "exact"
+    for field in ("resolved_url", "requirement"):
+        if field in other:
+            kept.setdefault(field, other[field])
+    if "configurations" in other:
+        kept["configurations"] = sorted(set(kept.get("configurations", ())) | set(other["configurations"]))
+    for field in ("checksum_confirmed", "retracted", "direct"):
+        if other.get(field):
+            kept[field] = True
+    if kept.get("direct") and "indirect" in kept:
+        kept["indirect"] = False
+    # Dev-only survives a merge only when BOTH rows say so: one runtime
+    # occurrence makes the package part of the shipped product.
+    if not (kept.get("scope") == "dev" and other.get("scope") == "dev"):
+        kept.pop("scope", None)
+    # OR-merge internality: if EITHER merged row carried a non-registry
+    # origin, the surviving row keeps it. A dep that is path/git/workspace
+    # in one manifest is internal, period — the registry-shaped duplicate
+    # must not wash that signal out of the confusion pass.
+    if (kept.get("origin", "registry") == "registry"
+            and other.get("origin", "registry") != "registry"):
+        kept["origin"] = other["origin"]
+    # Edges: a lockfile row knows them, a manifest row doesn't. The same
+    # (eco, package, version) has the same dependencies wherever it is
+    # recorded, so known-from-either wins and both edge lists union.
+    if "depends_on" in other:
+        kept["depends_on"] = sorted(set(kept.get("depends_on", [])) | set(other["depends_on"]))

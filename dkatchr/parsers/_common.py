@@ -1,6 +1,9 @@
 """Helpers shared across manifest parsers. Keep this small."""
 
 import re
+from pathlib import PurePosixPath
+
+from dkatchr.config import BUILD_PROPERTY_MAX_LENGTH
 
 from dkatchr.parsers._diagnostics import malformed
 
@@ -70,3 +73,41 @@ def toml_packages(text: str, key: str) -> list[dict]:
         else:
             malformed()
     return packages
+
+
+def ancestors(path):
+    """Directories containing a repo-relative POSIX path, nearest first."""
+    for parent in PurePosixPath(path).parents:
+        yield "" if str(parent) == "." else str(parent)
+
+
+def declared_version(value):
+    """Return a literal or an inclusive lower bound from a Maven/NuGet range."""
+    if not isinstance(value, str):
+        return ""
+    if value.startswith("["):
+        match = re.fullmatch(r"\[([^,()\[\]]+)(?:\]|,[^,()\[\]]*[)\]])", value)
+        if not match:
+            return ""
+        value = match.group(1).strip()
+    return value if re.fullmatch(r"[A-Za-z0-9_][\w.+-]*", value) else ""
+
+
+def substitute_properties(pattern, value, lookup):
+    """Bound interpolation before allocating repeated property values."""
+    size = len(value)
+    if size > BUILD_PROPERTY_MAX_LENGTH:
+        return value
+
+    def replace(match):
+        nonlocal size
+        replacement = lookup(match)
+        size += len(replacement) - len(match[0])
+        if size > BUILD_PROPERTY_MAX_LENGTH:
+            raise OverflowError
+        return replacement
+
+    try:
+        return pattern.sub(replace, value)
+    except OverflowError:
+        return value

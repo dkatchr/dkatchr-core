@@ -226,3 +226,12 @@ def test_fix_versions_only_for_own_package_and_never_commits():
     assert osv_fix_versions(rec, "PyPI", "pillow") == "10.3.0"
     assert "9e08eb8f" not in osv_fix_versions(rec)                  # legacy call: still no commits
     assert osv_fix_versions(rec, "npm", "unrelated") == "0.17.0,10.3.0,9.4.53"   # no own entry: fallback
+
+
+def test_unlocked_gradle_configuration_survives_sibling_test_lock():
+    from dkatchr.core.inventory import extract_project_inventory
+
+    files = {"build.gradle": "dependencies { implementation 'fixture:lib:1' }",
+             "gradle.lockfile": "fixture:lib:2=testRuntimeClasspath"}
+    inventory = extract_project_inventory({"Gradle": files}, None, [])
+    assert set(_queried(inventory)) == {("Maven", "fixture:lib", "1"), ("Maven", "fixture:lib", "2")}

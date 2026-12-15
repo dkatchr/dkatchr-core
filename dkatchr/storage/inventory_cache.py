@@ -5,13 +5,10 @@ MOVED FROM: dkatchr/inventory_cache.py
 WHY: It's local filesystem storage — belongs in storage/, separated from
 both the network clients and the business logic that uses it.
 
-Two on-disk pieces:
-  index.json                  — {full_name: {sha: ...}} — cache key
-  {owner}__{repo}.json        — {schema: int, deps: [...]} — full inventory
-
-Cache key is the commit SHA. If sha matches, we can reuse the inventory and
-skip the tree+manifest fetches entirely. Cache is rule-agnostic: rules apply
-at read time, so swapping rule sets costs zero API calls.
+The per-repository entry stores the scanned SHA, dependency rows and coverage
+in one atomic write. Scan-cache hits use that entry's SHA. The separate index
+tracks repository SHAs for other consumers. Failed external build lookups can
+set a retry deadline on an entry. Rules apply at read time.
 """
 
 import json
@@ -19,8 +16,9 @@ import os
 import re
 import tempfile
 import threading
+import time
 
-from dkatchr.config import CACHE_SCHEMA
+from dkatchr.config import BUILD_LOOKUP_RETRY_TTL, CACHE_SCHEMA
 
 
 class InventoryCache:
@@ -82,13 +80,18 @@ class InventoryCache:
                 or not all(isinstance(data.get(k), list)
                            for k in ("deps", "unreadable_manifests", "unresolved_projects"))):
             return None
+        retry_after = data.get("retry_after")
+        if retry_after is not None and (not isinstance(retry_after, (int, float)) or time.time() >= retry_after):
+            return None
         return data
 
     def write(self, owner: str, repo: str, deps: list[dict], *, sha: str | None = None,
-              tree_complete: bool = True, unreadable_manifests=(), unresolved_projects=()) -> None:
+              tree_complete: bool = True, unreadable_manifests=(), unresolved_projects=(), retry=False) -> None:
         payload = {"schema": CACHE_SCHEMA, "sha": sha, "deps": deps,
                    "tree_complete": tree_complete, "unreadable_manifests": unreadable_manifests,
                    "unresolved_projects": unresolved_projects}
+        if retry:
+            payload["retry_after"] = time.time() + BUILD_LOOKUP_RETRY_TTL
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.cache_dir,
                                          delete=False) as tmp:
             try:

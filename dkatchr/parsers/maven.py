@@ -1,11 +1,13 @@
-"""Maven / Gradle: pom.xml, gradle.lockfile."""
+"""Resolve Maven project dependencies against parent models and imported BOMs."""
 
-from dkatchr.parsers._diagnostics import collect_issues, malformed, unresolved
-import os
+import posixpath
 import re
 import xml.etree.ElementTree as ET
 
-from dkatchr.parsers._common import clean_declared_version, declared_dependency, strip_xml_namespace
+from dkatchr.config import BUILD_MODEL_MAX_DEPTH, MAVEN_POM_MAX_FETCHES
+from dkatchr.parsers._common import declared_dependency, declared_version, strip_xml_namespace, substitute_properties
+from dkatchr.parsers._diagnostics import report_issue
+from dkatchr.parsers.gradle import from_gradle_lockfile as from_gradle_lockfile  # compatibility
 
 
 _PROP_RE = re.compile(r"\$\{([^}]+)\}")
@@ -29,15 +31,17 @@ def _read_pom(text: str) -> dict | None:
     """The parts of a pom the effective-model resolution needs. None on bad XML."""
     try:
         root = ET.fromstring(text)
-    except ET.ParseError:
-        malformed()
+    except (ET.ParseError, ValueError, LookupError):
+        return None
+    if strip_xml_namespace(root.tag) != "project":
         return None
     parent = _child(root, "parent")
     par = None
     if parent is not None:
         par = {"g": _child_text(parent, "groupId"), "a": _child_text(parent, "artifactId"),
                "v": _child_text(parent, "version"),
-               "rel": _child_text(parent, "relativePath")}
+               "rel": ("../pom.xml" if _child(parent, "relativePath") is None else
+                       _child_text(parent, "relativePath") or "")}
     props: dict[str, str] = {}
     pe = _child(root, "properties")
     if pe is not None:
@@ -52,9 +56,15 @@ def _read_pom(text: str) -> dict | None:
         managed.append({"g": _child_text(d, "groupId"), "a": _child_text(d, "artifactId"),
                         "v": _child_text(d, "version"), "scope": _child_text(d, "scope"),
                         "type": _child_text(d, "type")})
+    # Nested declarations (including plugin dependencies) were supported by the
+    # single-file parser. Management entries supply versions to consumers.
+    management_entries = {
+        dep for section in root.iter() if strip_xml_namespace(section.tag) == "dependencyManagement"
+        for dep in section.iter() if strip_xml_namespace(dep.tag) == "dependency"
+    }
     deps = []
     for d in root.iter():
-        if strip_xml_namespace(d.tag) != "dependency":
+        if strip_xml_namespace(d.tag) != "dependency" or d in management_entries:
             continue
         deps.append({"g": _child_text(d, "groupId"), "a": _child_text(d, "artifactId"),
                      "v": _child_text(d, "version"), "scope": _child_text(d, "scope")})
@@ -70,51 +80,11 @@ def _substitute(value: str | None, props: dict[str, str]) -> str:
     if not value:
         return ""
     for _ in range(10):
-        new = _PROP_RE.sub(lambda m: props.get(m.group(1), m.group(0)), value)
+        new = substitute_properties(_PROP_RE, value, lambda m: props.get(m[1], m[0]))
         if new == value:
             break
         value = new
     return value
-
-
-def _dep_rows(model: dict, props: dict[str, str], managed: dict[tuple, str]) -> list[dict]:
-    rows = []
-    for d in model["deps"]:
-        gid, aid = _substitute(d["g"], props), _substitute(d["a"], props)
-        if not gid or not aid or "${" in gid or "${" in aid:
-            unresolved()
-            continue
-        ver = _substitute(d["v"], props) if d["v"] else managed.get((gid, aid), "")
-        requirement = ver
-        ver = clean_declared_version(requirement.split(",")[0])
-        # Still unresolved: the version comes from a parent / BOM outside the
-        # repo. A literal "${x}" is not a version — querying it is junk.
-        if not ver or "${" in ver:
-            unresolved(f"{gid}:{aid}")
-            continue
-        row = declared_dependency(f"{gid}:{aid}", requirement, ver,
-                                  exact=requirement in (ver, f"[{ver}]") and ver not in ("LATEST", "RELEASE"))
-        if (d.get("scope") or "").strip() == "test":
-            row["scope"] = "dev"
-        rows.append(row)
-    return rows
-
-
-def from_pom_xml(text: str) -> list[dict]:
-    """Parse one pom.xml on its own: ${property} references resolve against the
-    pom's own <properties>, and versionless dependencies against its own
-    <dependencyManagement>. Use resolve_maven_project() when the repo's other
-    poms are available — parents usually carry the properties."""
-    model = _read_pom(text)
-    if model is None:
-        return []
-    props = _base_props(model, {})
-    managed = {}
-    for m in model["managed"]:
-        g, a = _substitute(m["g"], props), _substitute(m["a"], props)
-        if m["v"]:
-            managed[(g, a)] = _substitute(m["v"], props)
-    return _dep_rows(model, props, managed)
 
 
 def _base_props(model: dict, inherited: dict[str, str]) -> dict[str, str]:
@@ -133,105 +103,148 @@ def _base_props(model: dict, inherited: dict[str, str]) -> dict[str, str]:
     return props
 
 
-def resolve_maven_project(poms: dict[str, str], on_issues=None) -> dict[str, list[dict]]:
-    """Inventory rows for every pom.xml of ONE repo, resolved against the repo's
-    own Maven project structure: each pom inherits its parent's properties and
-    <dependencyManagement> (parent found by <relativePath>, default
-    "../pom.xml", else by groupId:artifactId among the repo's poms), and
-    import-scope BOMs that live in the repo contribute their managed versions.
-
-    Pure: {path: pom text} in, {path: rows} out. Parents or BOMs published
-    elsewhere (spring-boot-starter-parent, a company parent on a private
-    registry) are NOT fetched, so their properties stay unresolved and those
-    dependencies are skipped rather than reported with a "${...}" version."""
+def resolve_maven_project(poms: dict[str, str], on_issues=None, *, get_pom=None) -> dict[str, list[dict]]:
+    """Build effective models from local GAVs and an injected Central lookup."""
     models = {}
+    local = {}
     for path, text in poms.items():
-        with collect_issues() as issues:
-            m = _read_pom(text)
-        if on_issues:
-            on_issues(path, issues)
-        if m is not None:
-            models[path] = m
-    by_ga = {}
-    for path, m in models.items():
-        if m["g"] and m["a"]:
-            by_ga.setdefault((m["g"], m["a"]), path)
+        model = _read_pom(text)
+        if model is None:
+            report_issue(on_issues, path, "Maven", "Invalid POM", invalid=True)
+            continue
+        models[path] = model
+        props = _base_props(model, {})
+        gav = tuple(_substitute(model[k], props) for k in ("g", "a", "v"))
+        local[gav] = path
 
-    def parent_path(path: str) -> str | None:
-        par = models[path]["parent"]
-        if not par:
+    external = {}
+
+    def locate(ref, props, relative=None):
+        gav = tuple(_substitute(ref[k], props) for k in ("g", "a", "v"))
+        if not all(gav) or any("$" in field for field in gav):
             return None
-        rel = par.get("rel")
-        if rel is None:
-            rel = "../pom.xml"
-        if rel:
-            base = os.path.dirname(path)
-            cand = os.path.normpath(os.path.join(base, rel))
-            if not cand.endswith(".xml"):
-                cand = os.path.join(cand, "pom.xml")
-            pm = models.get(cand)
-            if pm is not None and (pm["a"] == par.get("a")):
-                return cand
-        found = by_ga.get((par.get("g"), par.get("a")))
-        return found if found != path else None
+        if relative in models:
+            m = models[relative]
+            if tuple(_substitute(m[k], _base_props(m, {})) for k in ("g", "a", "v")) == gav:
+                return relative
+        if gav in local:
+            return local[gav]
+        if gav not in external and get_pom and len(external) < MAVEN_POM_MAX_FETCHES:
+            try:
+                content = get_pom(*gav)
+                model = _read_pom(content) if content else None
+            except Exception:
+                model = None
+            external[gav] = model
+        if external.get(gav) is not None:
+            models[gav] = external[gav]
+            return gav
+        return None
 
-    effective: dict[str, tuple[dict, dict]] = {}
+    cache = {}
 
-    def resolve(path: str, stack: frozenset = frozenset()) -> tuple[dict, dict]:
-        if path in effective:
-            return effective[path]
-        model = models[path]
-        props, managed = {}, {}
-        ppath = parent_path(path)
-        if ppath and ppath not in stack:
-            pprops, pmanaged = resolve(ppath, stack | {path})
-            props, managed = dict(pprops), dict(pmanaged)
-        props = _base_props(model, props)
-        for m in model["managed"]:
-            g, a = _substitute(m["g"], props), _substitute(m["a"], props)
-            v = _substitute(m["v"], props)
-            if (m.get("scope") or "") == "import" and (m.get("type") or "") == "pom":
-                bom = by_ga.get((g, a))
-                if bom and bom != path and bom not in stack:
-                    managed.update(resolve(bom, stack | {path})[1])
+    def resolve(key, stack):
+        if key in cache:
+            return cache[key]
+        chain = []
+        seen = set(stack)
+        problems = set()
+        cursor = key
+        while cursor is not None:
+            if cursor in seen or len(seen) >= BUILD_MODEL_MAX_DEPTH:
+                problems.add("Parent or BOM cycle or depth limit")
+                break
+            seen.add(cursor)
+            model = models[cursor]
+            chain.append(model)
+            parent = model["parent"]
+            if not parent:
+                break
+            relative = None
+            if isinstance(cursor, str) and parent["rel"]:
+                relative = posixpath.normpath(posixpath.join(posixpath.dirname(cursor), parent["rel"]))
+                if not relative.endswith(".xml"):
+                    relative = posixpath.join(relative, "pom.xml")
+            cursor = locate(parent, _base_props(model, {}), relative)
+            if cursor is None:
+                problems.add("Parent POM unavailable")
+
+        # Maven assembles inheritance before interpolating property references.
+        # In particular a child can override the version of its parent's BOM.
+        props, managed, imports, deps = {}, {}, {}, {}
+        for model in reversed(chain):
+            props = _base_props(model, props)
+        for model in reversed(chain):
+            # A parent's project.version denotes that parent's own version.
+            context = _base_props(model, props)
+            context.update({k: props[k] for k in model["props"]})
+            for entry in model["managed"]:
+                g, a, v = (_substitute(entry[k], context) for k in ("g", "a", "v"))
+                if entry["scope"] == "import" and entry["type"] == "pom":
+                    imports[g, a] = {"g": g, "a": a, "v": v}
+                else:
+                    managed[g, a] = v
+            for dep in model["deps"]:
+                item = {k: _substitute(v, context) for k, v in dep.items()}
+                deps[item["g"], item["a"]] = item
+
+        for ref in imports.values():
+            bom = locate(ref, {})
+            if bom is None:
+                problems.add("Imported BOM unavailable")
                 continue
-            if g and a and v and "${" not in v:
-                managed[(g, a)] = v
-        effective[path] = (props, managed)
-        return effective[path]
+            if bom in seen or len(seen) >= BUILD_MODEL_MAX_DEPTH:
+                problems.add("Parent or BOM cycle or depth limit")
+                continue
+            bom_managed, _, errors = resolve(bom, seen)
+            problems.update(errors)
+            for name, version in bom_managed.items():
+                managed.setdefault(name, version)
+        result = managed, deps.values(), problems
+        if "Parent or BOM cycle or depth limit" not in problems:
+            cache[key] = result
+        return result
 
     out = {}
-    for path, model in models.items():
-        props, managed = resolve(path)
-        with collect_issues() as issues:
-            out[path] = _dep_rows(model, props, managed)
-        if on_issues:
-            on_issues(path, issues)
+    for path in poms:
+        if path not in models:
+            continue
+        managed, declarations, problems = resolve(path, frozenset())
+        for problem in sorted(problems):
+            report_issue(on_issues, path, "Maven", problem)
+        rows = {}
+        for dep in declarations:
+            g, a = dep["g"], dep["a"]
+            requirement = dep["v"] or managed.get((g, a), "")
+            version = declared_version(requirement)
+            if not all(re.fullmatch(r"[\w.-]+", part) for part in (g, a)):
+                report_issue(on_issues, path, "Maven", "Unresolved Maven dependency coordinate")
+                continue
+            if not version or version in ("LATEST", "RELEASE"):
+                report_issue(on_issues, path, "Maven", f"Unresolved dependency version for {g}:{a}", missing=f"{g}:{a}")
+                continue
+            row = declared_dependency(f"{g}:{a}", requirement, version,
+                                      exact=requirement in (version, f"[{version}]"))
+            if dep["scope"] == "test":
+                row["scope"] = "dev"
+            rows[g, a] = row
+        # A pom's own <dependencyManagement> pins transitives the build may pull in (imported BOMs are
+        # excluded: they manage whole platforms). Report each unclaimed pin as an inferred version.
+        for entry in models[path]["managed"]:
+            g, a = entry["g"], entry["a"]
+            if entry.get("scope") == "import" or (g, a) in rows or not all(re.fullmatch(r"[\w.-]+", part or "") for part in (g, a)):
+                continue
+            version = declared_version(managed.get((g, a), ""))
+            if not version or version in ("LATEST", "RELEASE"):
+                continue
+            row = declared_dependency(f"{g}:{a}", managed[(g, a)], version, exact=False)
+            row.update(version_kind="inferred", version_source="managed", indirect=True)
+            if entry.get("scope") == "test":
+                row["scope"] = "dev"
+            rows[g, a] = row
+        out[path] = list(rows.values())
     return out
 
 
-def from_gradle_lockfile(text: str) -> list[dict]:
-    """gradle.lockfile: lines like 'group:artifact:version=config1,config2'."""
-    deps = []
-    seen = set()
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or line.startswith("empty="):
-            continue
-        m = re.match(r"^([^:=\s]+):([^:=\s]+):([^=\s]+)=", line)
-        if not m:
-            malformed()
-            continue
-        gid, aid, ver = m.group(1), m.group(2), m.group(3)
-        name = f"{gid}:{aid}"
-        key = (name, ver)
-        if key not in seen:
-            seen.add(key)
-            dep = {"package": name, "version": ver, "version_source": "resolved", "version_kind": "exact"}
-            # Gradle lists the configurations that pulled the module in; only
-            # test* configurations means it never reaches the runtime classpath.
-            configs = [c for c in line.split("=", 1)[1].split(",") if c.strip()]
-            if configs and all(c.strip().startswith("test") for c in configs):
-                dep["scope"] = "dev"
-            deps.append(dep)
-    return deps
+def from_pom_xml(text: str) -> list[dict]:
+    return resolve_maven_project({"pom.xml": text}).get("pom.xml", [])

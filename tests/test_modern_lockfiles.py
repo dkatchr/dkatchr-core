@@ -231,6 +231,9 @@ def test_version_kind_on_each_registered_parser():
         "go.sum": "example.invalid/sample v1.0.0 h1:synthetic",
         "pom.xml": "<project><dependency><groupId>x</groupId><artifactId>sample</artifactId>"
                    "<version>1.0</version></dependency></project>",
+        "build.gradle": 'dependencies { implementation "x:sample:1.0" }',
+        "build.gradle.kts": 'dependencies { implementation("x:sample:1.0") }',
+        "project.assets.json": '{"libraries":{"sample/1.0":{"type":"package"}}}',
         "gradle.lockfile": "x:sample:1.0=runtime",
         "packages.config": '<packages><package id="sample" version="1.0"/></packages>',
         "packages.lock.json": '{"dependencies":{"net":{"sample":{"resolved":"1.0"}}}}',
@@ -242,8 +245,13 @@ def test_version_kind_on_each_registered_parser():
     assert set(fixtures) == (set(EXACT_MANIFESTS) - {"bun.lockb"}) | {
         "sample" + suffix for suffix, _, _ in SUFFIX_MANIFESTS}
     for name, content in fixtures.items():
-        row, = manifest_handler(name)[1](content)
-        assert row["version_kind"] == "exact", name
+        rows = manifest_handler(name)[1](content)
+        if name == "go.sum":
+            assert rows == []  # a checksum alone cannot select a module
+            continue
+        row, = rows
+        expected = "declared_minimum" if name in ("go.mod", "build.gradle", "build.gradle.kts") else "exact"
+        assert row["version_kind"] == expected, name
 
 
 def test_runtime_sources_and_image_expansion_have_precision():

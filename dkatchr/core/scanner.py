@@ -25,20 +25,22 @@ import os
 from typing import Callable
 
 from dkatchr.clients.github import GitHubClient, IncompleteTree
+from dkatchr.clients.maven_pom import MavenPomClient
+from dkatchr.config import DEFAULT_CACHE_DIR
 from dkatchr.core.coverage import InventoryCoverage
-from dkatchr.parsers._diagnostics import collect_issues
 from dkatchr.core.inventory import (
     dedupe_inventory,
     propagate_dev_scope,
     prefer_cargo_lock,
     extract_file_inventory,
-    extract_maven_project_inventory,
+    extract_project_inventory,
 )
 from dkatchr.core.rules import apply_rules
 from dkatchr.core.runtime_inventory import expand_image_runtimes
 from dkatchr.core.transitive import expand_transitive
 from dkatchr.logger import log, repo_log
-from dkatchr.parsers import manifest_handler
+from dkatchr.parsers import manifest_handler, project_format
+from dkatchr.parsers._diagnostics import collect_issues
 from dkatchr.parsers.runtime import extract_runtime_inventory, is_runtime_source
 from dkatchr.storage.inventory_cache import InventoryCache
 
@@ -56,6 +58,7 @@ class Scanner:
         package_config: dict,
         transitive_resolver=None,
         image_resolver=None,
+        maven_pom_client=None,
     ) -> None:
         self.github         = github
         self.cache          = cache
@@ -67,6 +70,7 @@ class Scanner:
         # (FROM ruby:3.2) to the runtime version they ship today. None = the
         # tag text is used (reported at its minimum version).
         self.image_resolver = image_resolver
+        self.maven_poms = maven_pom_client or MavenPomClient(getattr(cache, "cache_dir", DEFAULT_CACHE_DIR))
 
     def _manifests_from_tarball(self, repo: dict, sha: str, manifest_blobs: list[dict],
                                 on_progress: ProgressCb) -> dict[str, str]:
@@ -126,6 +130,9 @@ class Scanner:
             skipped:    bool,
             rows:       list[dict],   # rule-matched CSV rows
             inventory:  list[dict],   # full inventory (for OSV pass)
+            tree_complete: bool,
+            unreadable_manifests: list[dict],
+            unresolved_projects: list[dict],  # path, ecosystem, reason
             from_cache: bool,
             sha:        str | None,
             error:      str | None,
@@ -203,6 +210,7 @@ class Scanner:
                 n for n in tree
                 if n.get("type") == "blob"
                 and (manifest_handler(os.path.basename(n.get("path", ""))) is not None
+                     or project_format(n.get("path", ""))
                      or is_runtime_source(n.get("path", "")))
             ]
             coverage = InventoryCoverage()
@@ -212,16 +220,15 @@ class Scanner:
                               "total": total_manifests})
 
             inventory = []
-            # pom.xml files are resolved together after the loop: a module's
-            # versions usually live in its parent pom's <properties> /
-            # <dependencyManagement>, which a per-file parse can't see.
-            poms: dict[str, str] = {}
+            projects = {}
+            retry = False
             # Monorepos: one tarball instead of hundreds of contents-API calls.
             readable = [n for n in manifest_blobs if os.path.basename(n["path"]) != "bun.lockb"]
             prefetched = self._manifests_from_tarball(repo, sha, readable, on_progress)
             for i, node in enumerate(manifest_blobs, 1):
                 path = node["path"]
                 filename = os.path.basename(path)
+                fmt = project_format(path)
                 if filename == "bun.lockb":
                     coverage.project(path, "unsupported_binary_lockfile")
                 else:
@@ -233,10 +240,12 @@ class Scanner:
                             raise ValueError("Missing file contents")
                     except Exception:
                         coverage.failed(path, "fetch_failed")
+                        if fmt:
+                            projects.setdefault(fmt, {})[path] = ""
                     else:
                         with collect_issues() as issues:
-                            if filename == "pom.xml":
-                                poms[path] = content
+                            if fmt:
+                                projects.setdefault(fmt, {})[path] = content
                             else:
                                 inventory.extend(extract_file_inventory(path, content))
                             inventory.extend(extract_runtime_inventory(path, content))
@@ -245,18 +254,22 @@ class Scanner:
                     on_progress({"phase": "fetching_manifests", "full_name": full_name,
                                  "fetched": i, "total": total_manifests})
 
-            if poms:
+            def project_progress(event):
+                if on_progress:
+                    on_progress({**event, "full_name": full_name})
+
+            def get_pom(group, artifact, version):
+                nonlocal retry
+                project_progress({"phase": "resolving_maven_pom"})
                 try:
-                    inventory.extend(extract_maven_project_inventory(poms, coverage.parsed))
+                    pom = self.maven_poms.get_pom(group, artifact, version)
                 except Exception:
-                    # Isolate an invalid effective model from the other poms.
-                    for path, content in poms.items():
-                        try:
-                            with collect_issues() as issues:
-                                inventory.extend(extract_file_inventory(path, content))
-                            coverage.parsed(path, issues)
-                        except Exception:
-                            coverage.failed(path, "parse_failed")
+                    pom = None
+                if pom is None:
+                    retry = True
+                return pom
+
+            inventory.extend(extract_project_inventory(projects, get_pom, coverage.parsed, project_progress))
 
             inventory = prefer_cargo_lock(inventory)
             if self.transitive is not None and inventory:
@@ -290,6 +303,8 @@ class Scanner:
             fields = coverage.finish(inventory)
             result.update(fields)
             try:
+                if retry:
+                    fields["retry"] = True
                 self.cache.write(owner, name, inventory, sha=sha,
                                  tree_complete=result["tree_complete"], **fields)
             except Exception as e:
