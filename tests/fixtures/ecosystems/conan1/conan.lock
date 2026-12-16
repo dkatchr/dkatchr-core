@@ -1,0 +1,34 @@
+{
+  "version": "0.4",
+  "graph_lock": {
+    "nodes": {
+      "0": {
+        "path": "conanfile.py",
+        "requires": [
+          "1"
+        ],
+        "build_requires": [
+          "3"
+        ]
+      },
+      "1": {
+        "ref": "orbit/1.1",
+        "requires": [
+          "2"
+        ],
+        "context": "host"
+      },
+      "2": {
+        "ref": "orbit-leaf/1.0@synthetic/stable",
+        "context": "host"
+      },
+      "3": {
+        "ref": "orbit-tool/2.0",
+        "context": "build",
+        "python_requires": [
+          "orbit-helper/1.0"
+        ]
+      }
+    }
+  }
+}

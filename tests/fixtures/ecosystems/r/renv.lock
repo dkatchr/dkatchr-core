@@ -1,0 +1,28 @@
+{
+  "R": {
+    "Version": "4.3.0"
+  },
+  "Packages": {
+    "orbit": {
+      "Package": "orbit",
+      "Version": "1.0-2",
+      "Source": "Repository",
+      "Repository": "CRAN",
+      "Requirements": [
+        "orbitLeaf"
+      ]
+    },
+    "orbitLeaf": {
+      "Package": "orbitLeaf",
+      "Version": "1.2",
+      "Source": "Repository",
+      "Repository": "CRAN",
+      "Requirements": []
+    },
+    "orbitLocal": {
+      "Package": "orbitLocal",
+      "Version": "2.1",
+      "Source": "Local"
+    }
+  }
+}

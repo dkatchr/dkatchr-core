@@ -386,3 +386,82 @@ def test_supported_feed_failure_is_counted_separately():
                                      for eco in ("Maven", "NuGet")]}
     result = detect_typosquats(inventory, {}, Mock(), supported_ecosystems=TopPackagesClient.SUPPORTED_ECOSYSTEMS)
     assert result["stats"]["skipped_unsupported"] == result["stats"]["skipped_no_feed"] == 1
+
+
+@pytest.mark.parametrize(("eco", "response", "extra", "latest", "downloads"), [
+    ("CocoaPods", {"versions": [{"name": "1.2", "created_at": "2020-01-02 00:00:00 UTC"}]}, [], None, None),
+    ("Pub", {"name": "orbit", "latest": {"version": "1.2"}, "versions": [
+        {"version": "1.2", "published": "2020-01-02T00:00:00Z"}]}, [{"downloadCount30Days": 4}], "1.2", 4),
+    ("Hex", {"name": "orbit", "inserted_at": "2019-01-01", "latest_version": "1.2", "downloads": {"all": 9},
+             "releases": [{"version": "1.2", "inserted_at": "2020-01-02"}]}, [], "1.2", 9),
+    ("CRAN", {"Package": "orbit", "Version": "1.2", "_downloads": {"count": 8},
+              "_releases": [{"version": "1.2", "date": "2020-01-02"}]}, [], "1.2", 8),
+    ("Hackage", {"1.2": "normal", "1.10": "normal"}, [
+        [{"packageName": "orbit", "downloads": 3}], "2020-01-02T00:00:00Z"], "1.10", 3),
+    ("ConanCenter", 'versions:\n  "1.2":\n    folder: all', [], None, None),
+    ("vcpkg", {"versions": [{"version-string": "2.0", "port-version": 2}]}, [], "2.0", None),
+])
+def test_package_index_metadata_and_cache(tmp_path, replay, eco, response, extra, latest, downloads):
+    replies, calls = replay
+    replies.extend([response, *extra])
+    client = RegistryMetaClient(str(tmp_path))
+    meta = client.get_package_meta(eco, "orbit", "1.2")
+    assert meta["exists"] and meta["latest_version"] == latest and meta["downloads"] == downloads
+    if eco not in ("vcpkg", "ConanCenter"):
+        assert meta["first_seen"].startswith("2020-01-02")
+    assert client.get_package_meta(eco, "orbit", "1.2") == meta
+    assert len(calls) == 1 + len(extra)
+    replies.extend([503, 404])
+    assert client.get_package_meta(eco, "orbit-missing") is None
+    assert client.get_package_meta(eco, "orbit-missing")["exists"] is False
+
+
+@pytest.mark.parametrize(("eco", "pages"), [
+    ("Pub", [{"packages": [{"package": "orbit"}], "next": "https://untrusted.invalid/"},
+             {"packages": [{"package": "orbit"}, {"package": "orbit-leaf"}]}]),
+    ("Hex", [[{"name": "orbit"}], [{"name": "orbit-leaf"}]]),
+    ("CRAN", [{"results": [{"Package": "orbit"}], "total": 2},
+              {"results": [{"Package": "orbit-leaf"}], "total": 2}]),
+    ("Hackage", [[{"packageName": "orbit", "downloads": 3}, {"packageName": "orbit-leaf", "downloads": 2}]]),
+])
+def test_registry_rank_and_pagination(tmp_path, replay, eco, pages):
+    replies, calls = replay
+    replies.extend(pages)
+    client = TopPackagesClient(str(tmp_path), count=2)
+    names, stats = client.get_top_with_stats(eco)
+    assert names == ["orbit", "orbit-leaf"] and stats["count"] == 2 and stats["source"]
+    assert client.get_top(eco) == names
+    assert len(calls) == len(pages) and all("untrusted.invalid" not in url for url in calls)
+    if eco == "CRAN":
+        assert calls[1].endswith("skip=1")
+    elif eco in ("Pub", "Hex"):
+        assert calls[1].endswith("page=2")
+
+
+def test_registry_checks_skip_unsupported_and_unknown_sources(tmp_path, replay):
+    metadata = RegistryMetaClient(str(tmp_path))
+    ranking = TopPackagesClient(str(tmp_path))
+    assert metadata.get_package_meta("SwiftURL", "git.example.invalid/example/orbit") is None
+    assert metadata.get_package_meta("Pub", "../orbit") is None
+    for eco in ("SwiftURL", "ConanCenter", "CocoaPods", "vcpkg"):
+        assert ranking.get_top(eco) == []
+    inv = {"fixture": [{"ecosystem": "SwiftURL", "package": "git.example.invalid/example/orbit", "origin": "git"},
+                       {"ecosystem": "Pub", "package": "orbit", "origin": "unknown"},
+                       {"ecosystem": "Pub", "package": "sdk", "origin": "sdk"}]}
+    result = detect_confusion(inv, [], metadata.get_package_meta, supported_ecosystems=metadata.SUPPORTED_ECOSYSTEMS)
+    assert result["stats"]["skipped_unsupported"] == 1 and not result["findings"]
+    result = detect_typosquats({"fixture": [{"ecosystem": "CocoaPods", "package": "Orbit"}]}, {},
+                               metadata.get_package_meta, supported_ecosystems=ranking.SUPPORTED_ECOSYSTEMS)
+    assert result["stats"]["skipped_unsupported"] == 1 and not result["findings"]
+
+
+def test_cli_hex_typosquat_metadata_gate(tmp_path, replay):
+    replies, _ = replay
+    replies.extend([[{"name": "orbit_leaf"}], [],
+                    {"name": "orbit_leef", "latest_version": "1.2", "releases": [], "downloads": {"all": 2}}])
+    writer, totals = Mock(), {}
+    _typosquat_pass(SimpleNamespace(cache_dir=str(tmp_path)),
+                    {"fixture": [{"ecosystem": "Hex", "package": "orbit_leef", "version": "1.2"}]}, writer, totals)
+    assert totals == {"typosquat_hits": 1}
+    row, = writer.write_rows.call_args.args[0]
+    assert row["ecosystem"] == "Hex" and json.loads(row["suspicion_signals"])["similar_to"] == "orbit_leaf"

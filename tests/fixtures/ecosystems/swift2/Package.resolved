@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "pins": [
+    {
+      "identity": "orbitkit",
+      "kind": "remoteSourceControl",
+      "location": "https://git.example.invalid/synthetic/OrbitKit.git",
+      "state": {
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "version": "1.2.0"
+      }
+    },
+    {
+      "identity": "orbit-leaf",
+      "kind": "remoteSourceControl",
+      "location": "git@git.example.invalid:synthetic/Leaf.git",
+      "state": {
+        "version": "2.0.0",
+        "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    }
+  ]
+}

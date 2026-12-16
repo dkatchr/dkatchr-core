@@ -360,3 +360,102 @@ def test_compose_variants_keep_images_alongside_gradle_inventory(tmp_path):
             ("deploy/docker-compose.tracing.agent.yml", "registry.invalid/agent", "1.2"),
             ("deploy/docker-compose.storage.yml", "registry.invalid/store", "3.4"),
         ]
+
+
+def test_package_manager_scan_to_osv_and_coverage(tmp_path):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from dkatchr.core.osv_enrichment import osv_enrich, osv_rows_for_repo
+
+    root = Path(__file__).parent / "fixtures" / "ecosystems"
+    files = {p.relative_to(root).as_posix(): p.read_text() for p in root.rglob("*") if p.is_file()}
+    files["separate/vcpkg.json"] = files["vcpkg/vcpkg.json"]
+    files["separate/vcpkg-configuration.json"] = files["vcpkg/vcpkg-configuration.json"]
+    result = Scanner(FixtureGitHub(files), InventoryCache(str(tmp_path)), {}).scan_repo(REPO, "", False)
+    assert result["error"] is None and not result["unreadable_manifests"]
+    assert {(d["path"], d["reason"]) for d in result["unresolved_projects"]} == {
+        ("stack/stack.yaml.lock", "stack_snapshot_packages_unavailable"),
+        ("vcpkg/vcpkg.json", "no_resolved_version"), ("separate/vcpkg.json", "no_resolved_version")}
+    inventory = result["inventory"]
+    ports = {r["package"]: r for r in inventory if r["ecosystem"] == "vcpkg" and r["version_kind"] == "exact"}
+    assert set(ports) == {"orbit", "orbit-leaf", "orbit-tool"}
+    assert ports["orbit"]["depends_on"] == ["orbit-leaf", "orbit-tool"] and ports["orbit"]["direct"]
+    assert ports["orbit"]["version"] == "1.4" and ports["orbit"]["port_version"] == 2
+    assert ports["orbit"]["registry_baseline"] == "a" * 40
+    minimum, = [r for r in inventory if r["ecosystem"] == "vcpkg" and r["package"] == "orbit"
+                and r["version_kind"] == "declared_minimum"]
+    assert minimum["requirement"] == ">=1.0#2" and minimum["version"] == "1.0"
+    assert minimum["file"] == "separate/vcpkg.json"
+    assert all(r["origin"] == "path" for r in inventory if r["package"] == "orbit-local" and r["ecosystem"] == "vcpkg")
+
+    osv = Mock()
+    osv.get_cached_ids.return_value = None
+    osv.query_batch.side_effect = lambda batch: [[] for _ in batch]
+    osv_enrich({"example/fixture": inventory}, osv)
+    queried = {t for call in osv.query_batch.call_args_list for t in call.args[0]}
+    assert {t[0] for t in queried} == {"SwiftURL", "Pub", "ConanCenter", "vcpkg", "Hex", "Hackage", "CRAN"}
+    assert ("SwiftURL", "git.example.invalid/synthetic/OrbitKit", "1.2.0") in queried
+    assert ("vcpkg", "orbit", "1.4") in queried
+    assert all(t[1] not in {"orbit_private", "orbit_test", "orbit_sdk", "orbitLocal", "orbit-local"} for t in queried)
+    # Even a cache hit for a different project's public package cannot annotate these rows.
+    excluded = [r for r in inventory if r["ecosystem"] == "CocoaPods" or
+                r["origin"] != "registry" and r["ecosystem"] != "SwiftURL"]
+    poison = {(r["ecosystem"], r["package"], r["version"]): [{"id": "EXAMPLE-1"}] for r in excluded}
+    assert osv_rows_for_repo("example/fixture", excluded, poison) == []
+
+
+def test_new_project_markers_and_broken_locks_are_directory_local(tmp_path):
+    markers = {"Package.swift": "SwiftURL", "Podfile": "CocoaPods", "pubspec.yaml": "Pub",
+               "conanfile.txt": "ConanCenter", "mix.exs": "Hex", "cabal.project": "Hackage",
+               "stack.yaml": "Hackage", "renv/activate.R": "CRAN"}
+    locks = {"Package.resolved": "SwiftURL", "Podfile.lock": "CocoaPods", "pubspec.lock": "Pub",
+             "conan.lock": "ConanCenter", "mix.lock": "Hex", "cabal.project.freeze": "Hackage",
+             "stack.yaml.lock": "Hackage", "renv.lock": "CRAN", "vcpkg.json": "vcpkg"}
+    files = {f"missing/{k}": "" for k in markers} | {f"broken/{k}": "{" for k in locks}
+    gh = FixtureGitHub(files)
+    result = Scanner(gh, InventoryCache(str(tmp_path)), {}).scan_repo(REPO, "", False)
+    assert {(d["path"], d["ecosystem"], d["reason"]) for d in result["unresolved_projects"]} == (
+        {(f"missing/{k}", v, "missing_lockfile") for k, v in markers.items()} |
+        {(f"broken/{k}", v, "parse_failed") for k, v in locks.items()})
+    assert {d["path"] for d in result["unreadable_manifests"]} == {f"broken/{k}" for k in locks}
+
+
+def test_partial_swift_lock_and_unknown_config_preserve_inventory(tmp_path):
+    import json
+
+    pins = [{"kind": "remoteSourceControl", "location": "https://git.example.invalid/fixture/Orbit.git",
+             "state": {"revision": "a" * 40}},
+            {"kind": "registry", "identity": "example.orbit", "state": {"version": "2.0.0"}}]
+    files = {"Package.resolved": json.dumps({"pins": pins, "version": 3}),
+             "vcpkg.json": '{"dependencies":["orbit"]}', "vcpkg-configuration.json": "{"}
+    result = Scanner(FixtureGitHub(files), InventoryCache(str(tmp_path)), {}).scan_repo(REPO, "", False)
+    assert {(d["path"], d["reason"]) for d in result["unresolved_projects"]} == {
+        ("Package.resolved", "swift_revision_without_version"),
+        ("Package.resolved", "swift_source_without_repository_url"),
+        ("vcpkg.json", "no_resolved_version"), ("vcpkg-configuration.json", "parse_failed")}
+    assert {(r["package"], r["origin"]) for r in result["inventory"]} == {
+        ("git.example.invalid/fixture/Orbit", "git"), ("example.orbit", "unknown"), ("orbit", "unknown")}
+
+
+def test_standalone_cabal_and_registry_only_vcpkg_lock(tmp_path):
+    files = {"a/orbit.cabal": "", "b/stack.yaml": "", "b/stack.yaml.lock": "packages: []\nsnapshots: []",
+             "b/member/orbit.cabal": "", "c/vcpkg.json": '{"dependencies":["orbit"]}',
+             "c/vcpkg_installed/vcpkg/vcpkg-lock.json": '{"https://git.example.invalid/registry":{"HEAD":"abc"}}'}
+    result = Scanner(FixtureGitHub(files), InventoryCache(str(tmp_path)), {}).scan_repo(REPO, "", False)
+    assert {(r["path"], r["reason"]) for r in result["unresolved_projects"]} == {
+        ("a/orbit.cabal", "missing_lockfile"), ("c/vcpkg.json", "no_resolved_version")}
+    port, = result["inventory"]
+    assert port["version_source"] == "declared" and port["version"] == ""
+
+
+def test_vcpkg_identical_minimum_and_installed_version_keep_their_evidence(tmp_path):
+    files = {"locked/vcpkg.json": '{"dependencies":["orbit"]}',
+             "locked/vcpkg_installed/vcpkg/status":
+                 "Package: orbit\nVersion: 1.2\nArchitecture: x64-fixture\nStatus: install ok installed",
+             "unlocked/vcpkg.json": '{"dependencies":[{"name":"orbit","version>=":"1.2"}]}'}
+    result = Scanner(FixtureGitHub(files), InventoryCache(str(tmp_path)), {}).scan_repo(REPO, "", False)
+    assert {(r["file"], r["version"], r["version_kind"]) for r in result["inventory"]} == {
+        ("locked/vcpkg_installed/vcpkg/status", "1.2", "exact"),
+        ("unlocked/vcpkg.json", "1.2", "declared_minimum")}
+    assert [d["path"] for d in result["unresolved_projects"]] == ["unlocked/vcpkg.json"]

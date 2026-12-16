@@ -1,0 +1,17 @@
+PODS:
+  - OrbitKit (1.2.0):
+    - OrbitKit/Core (= 1.2.0)
+  - OrbitKit/Core (1.2.0):
+    - OrbitLeaf (~> 1.0)
+  - OrbitLeaf (1.10)
+  - OrbitLocal (2.0)
+DEPENDENCIES:
+  - OrbitKit
+  - OrbitLocal (from `../OrbitLocal`)
+SPEC REPOS:
+  trunk:
+    - OrbitKit
+    - OrbitLeaf
+EXTERNAL SOURCES:
+  OrbitLocal:
+    :path: ../OrbitLocal

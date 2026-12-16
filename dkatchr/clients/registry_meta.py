@@ -35,6 +35,7 @@ from html.parser import HTMLParser
 from xml.etree import ElementTree
 
 import requests
+import yaml
 from urllib3.exceptions import ReadTimeoutError
 
 from dkatchr.clients.go_proxy import escape_go_path
@@ -43,6 +44,8 @@ from dkatchr.clients.registry_cache import read_snapshot, write_snapshot
 from dkatchr.clients.ratelimit import TokenBucket
 from dkatchr.config import (
     CRATESIO_META_URL,
+    PACKAGE_INDEX_URLS,
+    HACKAGE_RANK_URL,
     DEFAULT_REGISTRY_META_TTL,
     DKATCHR_USER_AGENT,
     GO_INDEX_MAX_PAGES,
@@ -68,6 +71,11 @@ from dkatchr.config import (
     RUBYGEMS_VERSIONS_URL,
 )
 from dkatchr.logger import log
+
+
+def _count(value):
+    return value if type(value) is int and value >= 0 else None
+
 
 def _not_found() -> dict:
     return {"exists": False, "created_at": None, "first_seen": None,
@@ -105,6 +113,7 @@ class RegistryMetaClient:
             for eco, rps in REGISTRY_META_RPS.items()
         }
         self._nuget = NugetServiceIndex()
+        self._hackage_downloads = None
         self._session = requests.Session()
         self._session.headers["User-Agent"] = DKATCHR_USER_AGENT
 
@@ -155,6 +164,8 @@ class RegistryMetaClient:
         return self._session.get(url, timeout=REGISTRY_META_TIMEOUT)
 
     def _fetch(self, ecosystem: str, name: str, version: str | None) -> dict | None:
+        if ecosystem in PACKAGE_INDEX_URLS:
+            return self._fetch_package_index(ecosystem, name, version)
         if ecosystem == "npm":
             return self._fetch_npm(name, version)
         if ecosystem == "PyPI":
@@ -172,6 +183,80 @@ class RegistryMetaClient:
         if ecosystem == "Go":
             return self._fetch_go(name, version)
         return None
+
+    def _fetch_package_index(self, ecosystem: str, name: str, version: str | None) -> dict | None:
+        # These registries address each package by a single URL path segment.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name):
+            return None
+        url = PACKAGE_INDEX_URLS[ecosystem].format(package=urllib.parse.quote(name, safe=""), initial=name[0])
+        response = self._get(ecosystem, url)
+        if response.status_code == 404:
+            return _not_found()
+        response.raise_for_status()
+        meta = {**_not_found(), "exists": True}
+        if ecosystem == "ConanCenter":
+            versions = yaml.safe_load(response.text)["versions"]
+            return meta if isinstance(versions, dict) and versions else None
+
+        data = response.json()
+        if ecosystem == "Hackage":
+            return self._hackage_meta(data, url, name, version)
+        if ecosystem == "vcpkg":
+            latest = data["versions"][0]
+            meta["latest_version"] = next(latest[k] for k in
+                ("version", "version-semver", "version-date", "version-string") if isinstance(latest.get(k), str))
+            return meta
+        if ecosystem == "CocoaPods":
+            dates = {r["name"]: r["created_at"].replace(" UTC", "+00:00") for r in data["versions"]}
+            if not dates:
+                return None
+        elif ecosystem == "Hex" and data.get("name") == name:
+            dates = {r["version"]: r["inserted_at"] for r in data["releases"] if r.get("inserted_at")}
+            meta["created_at"] = data.get("inserted_at")
+            meta["latest_version"] = data.get("latest_stable_version") or data.get("latest_version")
+            meta["downloads"] = _count(data.get("downloads", {}).get("all"))
+        elif ecosystem == "Pub" and data.get("name") == name:
+            dates = {r["version"]: r["published"] for r in data["versions"] if r.get("published")}
+            meta["latest_version"] = data["latest"]["version"]
+            try:
+                score = self._get(ecosystem, url + "/score")
+                score.raise_for_status()
+                meta["downloads"] = _count(score.json()["downloadCount30Days"])
+            except (requests.RequestException, KeyError, TypeError, ValueError):
+                pass
+        elif ecosystem == "CRAN" and data.get("Package") == name:
+            dates = {r["version"]: r["date"] for r in data.get("_releases", []) if r.get("date")}
+            meta["latest_version"] = data["Version"]
+            meta["downloads"] = _count(data.get("_downloads", {}).get("count"))
+        else:
+            return None
+        meta["created_at"] = meta["created_at"] or min(dates.values(), default=None)
+        meta["first_seen"] = dates.get(version)
+        return meta
+
+    def _hackage_meta(self, versions, url, name, version):
+        if not isinstance(versions, dict) or not versions or not all(
+                re.fullmatch(r"\d+(?:\.\d+)*", v) for v in versions):
+            return None
+        normal = [v for v, status in versions.items() if status == "normal"]
+        latest = max(normal, key=lambda v: tuple(map(int, v.split("."))), default=None)
+        meta = {**_not_found(), "exists": True, "latest_version": latest}
+        try:
+            if self._hackage_downloads is None:
+                ranking = self._get("Hackage", HACKAGE_RANK_URL)
+                ranking.raise_for_status()
+                self._hackage_downloads = {r["packageName"]: r["downloads"] for r in ranking.json()}
+            meta["downloads"] = _count(self._hackage_downloads.get(name))
+        except (requests.RequestException, KeyError, TypeError, ValueError):
+            pass
+        if version in versions:
+            try:
+                stamp = self._get("Hackage", f"{url.removesuffix('.json')}-{version}/upload-time")
+                stamp.raise_for_status()
+                meta["first_seen"] = datetime.fromisoformat(stamp.text.strip().replace("Z", "+00:00")).isoformat()
+            except (requests.RequestException, ValueError):
+                pass
+        return meta
 
     def _fetch_npm(self, name: str, version: str | None) -> dict | None:
         # Scoped names need the / encoded: @scope/pkg → @scope%2Fpkg.

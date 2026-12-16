@@ -12,10 +12,22 @@ To add a new ecosystem:
 
 import re
 
-from dkatchr.parsers import cargo, composer, go, gradle, maven, npm, nuget, pypi, python_locks, ruby
+from dkatchr.parsers import (
+    cargo, cocoapods, composer, conan, go, gradle, haskell, hex, maven, npm, nuget,
+    pub, pypi, python_locks, renv, ruby, swift, vcpkg,
+)
 
 # Exact filename → (ecosystem_label, parser_fn).
 EXACT_MANIFESTS: dict[str, tuple[str, callable]] = {
+    "Package.resolved": ("SwiftURL", swift.from_resolved),
+    "Podfile.lock": ("CocoaPods", cocoapods.from_podfile_lock),
+    "pubspec.lock": ("Pub", pub.from_pubspec_lock),
+    "conan.lock": ("ConanCenter", conan.from_conan_lock),
+    "vcpkg.json": ("vcpkg", vcpkg.from_manifest),
+    "mix.lock": ("Hex", hex.from_mix_lock),
+    "cabal.project.freeze": ("Hackage", haskell.from_cabal_freeze),
+    "stack.yaml.lock": ("Hackage", haskell.from_stack_lock),
+    "renv.lock": ("CRAN", renv.from_renv_lock),
     # npm
     "package.json":       ("npm",        npm.from_package_json),
     "package-lock.json":  ("npm",        npm.from_package_lock),
@@ -88,8 +100,16 @@ def manifest_handler(filename: str) -> tuple[str, callable] | None:
 
 
 # Field on a rule that lists package names for a given ecosystem.
-# Keep ecosystem labels matching OSV's expected values.
+# Local rule fields include inventory-only ecosystems such as CocoaPods.
 ECOSYSTEM_NAME_FIELD: dict[str, str] = {
+    "SwiftURL": "swift_names",
+    "CocoaPods": "cocoapods_names",
+    "Pub": "pub_names",
+    "ConanCenter": "conan_names",
+    "vcpkg": "vcpkg_names",
+    "Hex": "hex_names",
+    "Hackage": "hackage_names",
+    "CRAN": "cran_names",
     "npm":       "npm_names",
     "RubyGems":  "rubygems_names",
     "Maven":     "maven_names",
@@ -104,6 +124,8 @@ ECOSYSTEM_NAME_FIELD: dict[str, str] = {
 def project_format(path: str) -> str | None:
     """Group project manifests with their supporting files for a single scan."""
     name = path.rsplit("/", 1)[-1]
+    if name in ("vcpkg.json", "vcpkg-configuration.json") or vcpkg.is_status(path):
+        return "vcpkg"
     if name == "pom.xml":
         return "Maven"
     if (name in ("build.gradle", "build.gradle.kts", "gradle.lockfile", "gradle.properties",

@@ -1,0 +1,19 @@
+packages:
+- completed:
+    hackage: orbit-leaf-0.5@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,123
+  original:
+    hackage: orbit-leaf-0.5
+- completed:
+    git: https://git.example.invalid/synthetic/orbit
+    commit: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    name: orbit-local
+    version: 1.10
+  original:
+    git: https://git.example.invalid/synthetic/orbit
+    commit: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+snapshots:
+- completed:
+    url: https://snapshots.example.invalid/fixture.yaml
+    sha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+    size: 123
+  original: fixture

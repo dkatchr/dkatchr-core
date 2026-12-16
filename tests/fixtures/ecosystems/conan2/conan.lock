@@ -1,0 +1,19 @@
+{
+  "version": "0.5",
+  "requires": [
+    "orbit/1.1#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb%1700000000.0",
+    [
+      "orbit-leaf/1.0@synthetic/stable",
+      {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "cccccccccccccccccccccccccccccccc"
+      }
+    ]
+  ],
+  "build_requires": [
+    "orbit-tool/2.0"
+  ],
+  "python_requires": [
+    "orbit-helper/1.0"
+  ],
+  "config_requires": []
+}

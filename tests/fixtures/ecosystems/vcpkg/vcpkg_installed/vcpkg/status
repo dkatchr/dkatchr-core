@@ -1,0 +1,22 @@
+Package: orbit
+Version: 1.4
+Port-Version: 2
+Architecture: x64-fixture
+Depends: orbit-leaf
+Status: install ok installed
+
+Package: orbit
+Feature: render
+Architecture: x64-fixture
+Depends: orbit, orbit-tool:x64-fixture
+Status: install ok installed
+
+Package: orbit-leaf
+Version: 1.2
+Architecture: x64-fixture
+Status: install ok installed
+
+Package: orbit-tool
+Version: 1.0
+Architecture: x64-fixture
+Status: install ok installed

@@ -17,7 +17,22 @@ from dkatchr.clients.osv import OSVClient
 from dkatchr.config import LOCKFILE_SOURCES, OSV_BATCH_SIZE
 from dkatchr.logger import log
 from dkatchr.output.schema import empty_row
-from dkatchr.parsers import ECOSYSTEM_NAME_FIELD
+
+
+# OSV ecosystem identifiers are a protocol contract independent of rule fields.
+OSV_ECOSYSTEMS = frozenset({
+    "npm", "PyPI", "Maven", "NuGet", "crates.io", "Go", "Packagist", "RubyGems",
+    "SwiftURL", "Pub", "ConanCenter", "vcpkg", "Hex", "Hackage", "CRAN",
+})
+
+
+def _queryable(dep: dict) -> bool:
+    if dep["ecosystem"] not in OSV_ECOSYSTEMS:
+        return False
+    if dep["ecosystem"] == "SwiftURL":
+        version = dep.get("version") or ""
+        return dep.get("origin") == "git" and re.fullmatch(r"v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", version) is not None
+    return dep.get("origin", "registry") == "registry"
 
 
 # ---------------------------------------------------------------------------
@@ -231,8 +246,6 @@ def osv_enrich(
     (ecosystem, package, version) tuple and return:
         {(eco, pkg, ver): [vuln_record, ...]}
     """
-    osv_ecosystems = set(ECOSYSTEM_NAME_FIELD.keys())  # all our labels match OSV
-
     # 1. Build the unique tuple set.
     #    Deduplication: for any (ecosystem, package) pair where both a
     #    "resolved" and a "declared" entry exist in the SAME DIRECTORY, use
@@ -258,16 +271,13 @@ def osv_enrich(
             if dep.get("version_source") in LOCKFILE_SOURCES
             and dep.get("package")
             and dep.get("version")
-            and dep.get("origin", "registry") == "registry"
-            and dep["ecosystem"] in osv_ecosystems
+            and _queryable(dep)
         }
         for dep in inv:
             eco = dep["ecosystem"]
-            if eco not in osv_ecosystems:
-                continue
             if not dep.get("package") or not dep.get("version"):
                 continue
-            if dep.get("origin", "registry") != "registry":
+            if not _queryable(dep):
                 continue
             # Skip declared entry when a resolved pin exists for the same
             # (ecosystem, package) in this repo — prefer the exact version.
@@ -462,7 +472,7 @@ def osv_rows_for_repo(
         # Non-registry rows never get OSV findings — their tuples were never
         # queried, and a same-named tuple queried for ANOTHER repo's registry
         # row must not attach advisories to a path/git/workspace dep here.
-        if dep.get("origin", "registry") != "registry":
+        if not _queryable(dep):
             continue
         tup = (dep["ecosystem"], dep["package"], dep["version"])
         vulns = tuple_to_vulns.get(tup)

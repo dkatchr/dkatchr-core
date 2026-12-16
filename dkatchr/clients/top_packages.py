@@ -50,6 +50,7 @@ from dkatchr.clients.ratelimit import TokenBucket
 from dkatchr.config import (
     DEFAULT_TOP_PACKAGES_TTL,
     DKATCHR_USER_AGENT,
+    PUB_RANK_URL, HEX_RANK_URL, HACKAGE_RANK_URL, CRAN_RANK_URL,
     REGISTRY_META_RPS,
     NUGET_SEARCH_PAGE_SIZE,
     TOP_PACKAGES_CACHE_SCHEMA,
@@ -134,7 +135,7 @@ class TopPackagesClient:
         except Exception as exc:
             log(f"[!] top_packages: {ecosystem} feed failed ({type(exc).__name__})")
             return [], stats
-        if not names:
+        if not names or not all(isinstance(n, str) and n for n in names):
             if ecosystem == "npm" and published is not None and self._npm_stale(published):
                 stats["stale"] = True
             return [], stats
@@ -161,6 +162,14 @@ class TopPackagesClient:
             pass  # progress emit failures must never break the work
 
     def _fetch(self, ecosystem: str, on_progress: ProgressCb) -> list[str]:
+        if ecosystem in ("Pub", "Hex", "CRAN"):
+            return self._fetch_ranked_pages(ecosystem, on_progress)
+        if ecosystem == "Hackage":
+            response = self._get(HACKAGE_RANK_URL, ecosystem)
+            response.raise_for_status()
+            names = [r["packageName"] for r in response.json()][:self.count]
+            self._emit(on_progress, ecosystem, len(names))
+            return names
         if ecosystem == "NuGet":
             return self._fetch_nuget(on_progress)
         if ecosystem == "PyPI":
@@ -172,6 +181,40 @@ class TopPackagesClient:
         if ecosystem == "RubyGems":
             return self._fetch_rubygems(on_progress)
         return []
+
+    def _fetch_ranked_pages(self, ecosystem, on_progress):
+        names = {}
+        page = 1
+        offset = 0
+        while len(names) < self.count:
+            if ecosystem == "CRAN":
+                url = CRAN_RANK_URL.format(limit=min(100, self.count - len(names)), skip=offset)
+            else:
+                template = PUB_RANK_URL if ecosystem == "Pub" else HEX_RANK_URL
+                url = template.format(page=page)
+            response = self._get(url, ecosystem)
+            response.raise_for_status()
+            data = response.json()
+            if ecosystem == "Pub":
+                items = [r["package"] for r in data["packages"]]
+            elif ecosystem == "Hex":
+                items = [r["name"] for r in data]
+            else:
+                items = [r["Package"] for r in data["results"]]
+                offset += len(items)
+            if not items:
+                break
+            before = len(names)
+            names.update(dict.fromkeys(items))
+            if len(names) == before:
+                break
+            self._emit(on_progress, ecosystem, min(len(names), self.count))
+            if ecosystem == "Pub" and not data.get("next"):
+                break
+            if ecosystem == "CRAN" and offset >= data["total"]:
+                break
+            page += 1
+        return list(names)[:self.count]
 
     def _get(self, url: str, ecosystem: str) -> requests.Response:
         self._buckets[ecosystem].acquire()

@@ -1,0 +1,21 @@
+packages:
+  orbit_core:
+    dependency: "direct main"
+    description: {name: orbit_core, url: "https://pub.dev"}
+    source: hosted
+    version: "2.0.0"
+  orbit_leaf:
+    dependency: transitive
+    description: {name: orbit_leaf, url: "https://pub.dev"}
+    source: hosted
+    version: "1.10.0"
+  orbit_test:
+    dependency: "direct dev"
+    description: {name: orbit_test, url: "https://packages.example.invalid"}
+    source: hosted
+    version: "1.0.0"
+  orbit_sdk:
+    dependency: "direct main"
+    description: flutter
+    source: sdk
+    version: "0.0.0"

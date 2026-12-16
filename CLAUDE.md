@@ -7,3 +7,9 @@ A pom's own `<dependencyManagement>` entries that no declaration claims are repo
 For a NuGet package/version found in several files, preserve every contributing path in `source_files`. Consumers comparing directories use this list, falling back to `file` for a single source. The primary attribution prefers a declaration, then restored evidence, then an inferred dependency. Version precision describes the strongest evidence for the repository-wide row. Each project's coverage diagnostic describes its own evidence.
 
 Exercise these rules through the scanner with synthetic manifests in `tests/test_inventory_coverage.py` and through the parsers in `tests/test_build_projects.py`.
+
+SwiftPM, CocoaPods, Pub, Conan, vcpkg, Hex, Haskell and renv use the normal inventory and coverage seams. Preserve locked transitive packages. Emit `depends_on` only for formats that record edges, and apply development scope only from explicit lock evidence. Preserve distinct public and non-public rows through deduplication. The OSV query and finding paths share the same eligibility check. SwiftURL uses versioned repository coordinates. CocoaPods has inventory and public metadata coverage.
+
+Resolve vcpkg manifests, configuration and installed status within the same project. Baselines identify registry revisions. Uninstalled port declarations retain their requirement and appear in project coverage. A Stack snapshot or Swift revision can be pinned while its package list or release version remains unresolved. Coverage records these gaps alongside the usable inventory.
+
+Public metadata and ranked-name feeds have independent capability sets in the registry clients. Keep endpoint definitions and rate limits in `dkatchr/config.py`. Use synthetic lock fixtures under `tests/fixtures/ecosystems/`, scanner coverage tests and offline registry replay to verify these contracts.
