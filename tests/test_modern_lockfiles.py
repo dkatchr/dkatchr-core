@@ -270,3 +270,13 @@ def test_runtime_sources_and_image_expansion_have_precision():
     assert all(r["version_kind"] for r in images)
     expanded = expand_image_runtimes(images)
     assert {r["version_kind"] for r in expanded} == {"declared_minimum", "inferred"}
+
+
+def test_npm_hosted_git_repo_url_is_git_but_tarball_is_url():
+    from dkatchr.parsers.npm import _declared_spec_origin
+    assert _declared_spec_origin("https://github.com/orbit/orbit-lib#v1") == "git"
+    assert _declared_spec_origin("https://github.com/orbit/orbit-lib") == "git"
+    assert _declared_spec_origin("https://gitlab.com/orbit/orbit-lib#" + "a" * 40) == "git"
+    assert _declared_spec_origin("https://bitbucket.org/orbit/orbit-lib.git#main") == "git"
+    assert _declared_spec_origin("https://github.com/orbit/orbit-lib/archive/refs/tags/v1.tar.gz") == "url"
+    assert _declared_spec_origin("https://example.org/orbit-1.0.0.tgz") == "url"
