@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from dkatchr.config import LOCKFILE_SOURCES
 from dkatchr.parsers import manifest_handler, project_ecosystem, project_format
+from dkatchr.parsers._common import ancestors
 
 
 def _key(path, ecosystem, name):
@@ -22,9 +23,43 @@ class InventoryCoverage:
         self.unresolved = {}
         self.missing = defaultdict(dict)
 
-    def project(self, path, reason):
+    def check_package_locks(self, tree):
+        # A project marker can establish a coverage gap from filenames alone.
+        # A lock in another application in a monorepo cannot close that gap.
+        markers = {
+            "Package.swift": ("SwiftURL", "Package.resolved"),
+            "Podfile": ("CocoaPods", "Podfile.lock"),
+            "pubspec.yaml": ("Pub", "pubspec.lock"),
+            "conanfile.py": ("ConanCenter", "conan.lock"),
+            "conanfile.txt": ("ConanCenter", "conan.lock"),
+            "mix.exs": ("Hex", "mix.lock"),
+            "stack.yaml": ("Hackage", "stack.yaml.lock"),
+            "cabal.project": ("Hackage", "cabal.project.freeze"),
+        }
+        paths = {n["path"] for n in tree if n.get("type") == "blob" and n.get("path")}
+        for path in paths:
+            directory, name = os.path.split(path)
+            if name in markers:
+                ecosystem, lock = markers[name]
+            elif name.endswith(".cabal"):
+                # cabal can build a single package without a cabal.project file.
+                # For an enclosing explicit build project, diagnose its own marker.
+                if any(os.path.join(parent, build) in paths for parent in ancestors(path)
+                       for build in ("cabal.project", "cabal.project.freeze", "stack.yaml", "stack.yaml.lock")):
+                    continue
+                ecosystem, lock = "Hackage", "cabal.project.freeze"
+            elif name == "activate.R" and os.path.basename(directory) == "renv":
+                ecosystem, lock = "CRAN", "renv.lock"
+                directory = os.path.dirname(directory)
+            else:
+                continue
+            if os.path.join(directory, lock) not in paths:
+                self.project(path, "missing_lockfile", ecosystem)
+
+    def project(self, path, reason, ecosystem=None):
         handler = manifest_handler(os.path.basename(path))
-        ecosystem = handler[0] if handler else project_ecosystem(project_format(path)) or "Runtime"
+        if ecosystem is None:
+            ecosystem = handler[0] if handler else project_ecosystem(project_format(path)) or "Runtime"
         self.unresolved[path, reason] = {"path": path, "ecosystem": ecosystem, "reason": reason}
 
     def failed(self, path, reason):
@@ -63,7 +98,8 @@ class InventoryCoverage:
         for path, names in self.missing.items():
             if path in self.unreadable:
                 continue
-            ecosystem, _ = manifest_handler(os.path.basename(path))
+            handler = manifest_handler(os.path.basename(path))
+            ecosystem = handler[0] if handler else project_ecosystem(project_format(path))
             for name, reason in names.items():
                 if name is None or _key(path, ecosystem, name) not in locked:
                     self.project(path, reason)

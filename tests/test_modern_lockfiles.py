@@ -1,6 +1,7 @@
 """Synthetic package graphs for each supported modern lockfile."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -242,6 +243,10 @@ def test_version_kind_on_each_registered_parser():
         "composer.json": '{"require":{"example/sample":"1.0.0"}}',
         "composer.lock": '{"packages":[{"name":"example/sample","version":"1.0.0"}]}',
     }
+    additional = Path(__file__).parent / "fixtures" / "ecosystems"
+    for path in sorted(additional.rglob("*")):
+        if path.is_file() and path.name in EXACT_MANIFESTS:
+            fixtures[path.name] = path.read_text()
     assert set(fixtures) == (set(EXACT_MANIFESTS) - {"bun.lockb"}) | {
         "sample" + suffix for suffix, _, _ in SUFFIX_MANIFESTS}
     for name, content in fixtures.items():
@@ -249,9 +254,8 @@ def test_version_kind_on_each_registered_parser():
         if name == "go.sum":
             assert rows == []  # a checksum alone cannot select a module
             continue
-        row, = rows
-        expected = "declared_minimum" if name in ("go.mod", "build.gradle", "build.gradle.kts") else "exact"
-        assert row["version_kind"] == expected, name
+        expected = "declared_minimum" if name in ("vcpkg.json", "go.mod", "build.gradle", "build.gradle.kts") else "exact"
+        assert rows and all(row["version_kind"] == expected for row in rows), name
 
 
 def test_runtime_sources_and_image_expansion_have_precision():

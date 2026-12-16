@@ -14,7 +14,7 @@
 
 # dKatchr
 
-Multi-ecosystem Software Composition Analysis (SCA) scanner for GitHub. Point it at one or more GitHub orgs (or a specific list of repos), and it discovers every dependency manifest across 8 package ecosystems, enriches findings against multiple vulnerability intelligence sources, and flags supply-chain risks that plain CVE scanning misses - dependency confusion, typosquatting, and unauthenticated internal-name exposure.
+Multi-ecosystem Software Composition Analysis (SCA) scanner for GitHub. Point it at one or more GitHub orgs (or a specific list of repos), and it discovers every dependency manifest across 16 package ecosystems, enriches findings against multiple vulnerability intelligence sources, and flags supply-chain risks that plain CVE scanning misses - dependency confusion, typosquatting, and unauthenticated internal-name exposure.
 
 No CI pipeline changes, no agents, no per-repo setup. Connect a GitHub token, point at an org, get a CSV.
 
@@ -29,7 +29,7 @@ Most free SCA tools stop at "does this version have a CVE." dKatchr adds the lay
 
 ## Features
 
-- **8 package ecosystems**: npm, PyPI, Maven (incl. Gradle lockfiles), RubyGems, Go, NuGet, crates.io, Packagist (PHP/Composer) - see the full manifest table below.
+- **16 package ecosystems** cover JavaScript, Python, JVM, Ruby, Go, .NET, Rust, PHP, Swift, CocoaPods, Dart/Flutter, Conan, vcpkg, Elixir, Haskell and R.
 - **OSV.dev enrichment** - batch CVE/advisory lookups against Google's open-source vulnerability database, with a two-tier cache to keep re-scans fast.
 - **CISA KEV overlay** - flags findings with a documented history of active exploitation in the wild.
 - **EPSS scoring** - attaches the daily-updated exploit-probability percentage from FIRST.org to every CVE-bearing finding.
@@ -47,21 +47,35 @@ Most free SCA tools stop at "does this version have a CVE." dKatchr adds the lay
 
 ## Supported manifests
 
-| Ecosystem | Files |
-|---|---|
-| npm | `package.json`, `package-lock.json` and `npm-shrinkwrap.json` (v1–v3), `bun.lock` (text), `yarn.lock` (Classic and Berry), `pnpm-lock.yaml` (v5, v6, v9) |
-| PyPI | `requirements.txt` and requirements-file variants, `setup.py`, `setup.cfg`, `pyproject.toml`, `Pipfile.lock`, `poetry.lock`, `uv.lock`, `pdm.lock`, `pylock.toml` and named `pylock.*.toml` files |
-| Maven / Gradle | `pom.xml` with local and Maven Central parents and imported BOMs, `build.gradle`, `build.gradle.kts`, `gradle.lockfile`, `gradle/libs.versions.toml`, `gradle.properties` |
-| RubyGems | `Gemfile`, `Gemfile.lock` |
-| Go | `go.mod`, `go.work`, `go.sum` (checksum confirmation) |
-| NuGet | `*.csproj`, `*.fsproj`, `*.vbproj`, `Directory.Packages.props`, `Directory.Build.props`, `Directory.Build.targets`, repository-local imported props/targets, `project.assets.json`, `packages.lock.json`, `packages.config`, `*.deps.json` |
-| crates.io | `Cargo.lock`, `Cargo.toml` declarations |
-| Packagist (PHP) | `composer.json`, `composer.lock` |
-| Runtimes & images | `.ruby-version`, `.nvmrc`, `.node-version`, `.python-version`, `.tool-versions`, `.java-version`, `.sdkmanrc`, `global.json`, `rust-toolchain(.toml)`, `mix.exs`, runtime fields of `go.mod` / `package.json` / `Gemfile` / `composer.json` / `pyproject.toml` / `pom.xml` / `build.gradle` / `*.csproj`, `Dockerfile*`, `docker-compose*.yml`, Kubernetes / Helm YAML, `.github/workflows/*.yml` |
+| Ecosystem | Inventory | OSV advisory | Confusion | Typosquat |
+|---|---|---|---|---|
+| npm | `package.json`, `package-lock.json` and `npm-shrinkwrap.json` (v1–v3), `bun.lock` (text), `yarn.lock` (Classic and Berry), `pnpm-lock.yaml` (v5, v6, v9) | npm | Yes | Yes |
+| PyPI | `requirements.txt` and requirements-file variants, `setup.py`, `setup.cfg`, `pyproject.toml`, `Pipfile.lock`, `poetry.lock`, `uv.lock`, `pdm.lock`, `pylock.toml` and named `pylock.*.toml` files | PyPI | Yes | Yes |
+| Maven / Gradle | `pom.xml` with local and Maven Central parents and imported BOMs, `build.gradle`, `build.gradle.kts`, `gradle.lockfile`, `gradle/libs.versions.toml`, `gradle.properties` | Maven | Yes | skipped_unsupported |
+| RubyGems | `Gemfile`, `Gemfile.lock` | RubyGems | Yes | Yes |
+| Go | `go.mod`, `go.work`, `go.sum` (checksum confirmation) | Go | Yes | skipped_unsupported |
+| NuGet | `*.csproj`, `*.fsproj`, `*.vbproj`, `Directory.Packages.props`, `Directory.Build.props`, `Directory.Build.targets`, repository-local imported props/targets, `project.assets.json`, `packages.lock.json`, `packages.config`, `*.deps.json` | NuGet | Yes | Yes |
+| crates.io | `Cargo.lock`, `Cargo.toml` declarations | crates.io | Yes | Yes |
+| Packagist (PHP) | `composer.json`, `composer.lock` | Packagist | Yes | Yes |
+| SwiftPM | `Package.resolved` v1, v2 and v3 | `SwiftURL` for versioned Git pins | skipped_unsupported | skipped_unsupported |
+| CocoaPods | `Podfile.lock`, including subspecs | Unavailable | Yes | skipped_unsupported |
+| Dart / Flutter | `pubspec.lock` | `Pub` | Yes | Yes |
+| Conan | `conan.lock` from Conan 1 and 2 | `ConanCenter` | Yes | skipped_unsupported |
+| vcpkg | `vcpkg.json`, `vcpkg-configuration.json`, installed status | `vcpkg` | Yes | skipped_unsupported |
+| Elixir | `mix.lock` | `Hex` | Yes | Yes |
+| Haskell | `cabal.project.freeze`, `stack.yaml.lock` | `Hackage` | Yes | Yes |
+| R | `renv.lock` | `CRAN` | Yes | Yes |
+| Runtimes & images | `.ruby-version`, `.nvmrc`, `.node-version`, `.python-version`, `.tool-versions`, `.java-version`, `.sdkmanrc`, `global.json`, `rust-toolchain(.toml)`, `mix.exs`, runtime fields of `go.mod` / `package.json` / `Gemfile` / `composer.json` / `pyproject.toml` / `pom.xml` / `build.gradle` / `*.csproj`, `Dockerfile*`, `docker-compose*.yml`, Kubernetes / Helm YAML, `.github/workflows/*.yml` | Runtime advisory sources | — | — |
 
 The CLI warns for each repository with incomplete inventory coverage and prints totals even when the findings CSV is empty. If GitHub truncates a recursive tree, dKatchr walks the subtrees at the scanned commit. A failed subtree or manifest read leaves the available inventory usable and triggers a fresh scan at the next run. Binary `bun.lockb` appears as an unresolved project. Committing Bun’s text lockfile enables exact package inventory.
 
 Inventory and finding rows carry `version_kind`. A pin or lockfile entry is `exact`, a declaration reduced to a version candidate is `declared_minimum`, and a transitive resolver result is `inferred`. The `requirement` field preserves the declaration’s version constraint, including its operators.
+
+SwiftPM inventory uses each pinned Git repository’s host and case-sensitive path. A revision-only pin retains its commit and produces an unresolved-project diagnostic for version matching. CocoaPods subspecs contribute edges to the parent pod. Pub records direct, transitive and direct development dependencies. Conan 1 records graph edges and build contexts. Conan 2 lists selected recipes, including build and Python requirements. Hex records edges by package name, including installed optional dependencies. The advisory column uses the identifiers published by OSV. [OSV ecosystem definitions](https://ossf.github.io/osv-schema/#affectedpackage-field)
+
+vcpkg manifests supply direct declarations, including feature dependencies, minimums and overrides. A registry baseline identifies a registry revision. The per-installation `vcpkg-lock.json` also tracks registry revisions. Only a checked-in `vcpkg_installed/vcpkg/status` supplies installed port versions and transitive edges. A declaration without installed evidence stays in `unresolved_projects`. [vcpkg versioning](https://learn.microsoft.com/en-us/vcpkg/users/versioning) · [vcpkg registry lockfile](https://github.com/microsoft/vcpkg-tool/pull/69)
+
+Cabal freeze files supply solver pins and retain version constraints. Stack supplies the completed package locations in its lock. An external snapshot produces `stack_snapshot_packages_unavailable` because its package list is outside the lock. renv records package versions and any explicit requirements. CRAN advisory lookups use packages identified as CRAN repository records.
 
 Gradle locks carry exact versions and their configurations. Build scripts contribute unlocked declarations, including referenced catalog aliases and platforms. For NuGet, a restored assets graph takes precedence over a package lock and project declarations for the same project.
 
@@ -160,7 +174,7 @@ Run `python -m dkatchr --help` for the full flag reference - every flag is self-
 }
 ```
 
-Supported name fields: `npm_names`, `pypi_names`, `maven_names`, `rubygems_names`, `go_names`, `nuget_names`, `cargo_names`, `composer_names`.
+Supported name fields: `npm_names`, `pypi_names`, `maven_names`, `rubygems_names`, `go_names`, `nuget_names`, `cargo_names`, `composer_names`, `swift_names`, `cocoapods_names`, `pub_names`, `conan_names`, `vcpkg_names`, `hex_names`, `hackage_names`, `cran_names`.
 
 ### Internal namespace patterns (for confusion detection)
 
@@ -187,6 +201,16 @@ Confusion detection queries dependencies with internal-source or namespace evide
 | NuGet | Case-insensitive ID, with verified prefix ownership | NuGet Gallery total downloads | Total |
 | Maven Central | Exact groupId:artifactId and public groupId | Unavailable | Unknown |
 | Go | Exact module path, including vanity domains | Unavailable | Unknown |
+| SwiftPM | skipped_unsupported (Git URL identity) | skipped_unsupported | Unknown |
+| CocoaPods | Trunk pod metadata | skipped_unsupported | Unknown |
+| Pub | pub.dev package metadata | pub.dev download ranking | Last 30 days when published |
+| ConanCenter | ConanCenter recipe index | skipped_unsupported | Unknown |
+| vcpkg | Built-in registry port index | skipped_unsupported | Unknown |
+| Hex | hex.pm package metadata | hex.pm download ranking | Total |
+| Hackage | Hackage package versions and upload time | Hackage recent downloads | Recent, when listed |
+| CRAN | CRAN mirror on R-universe | R-universe package score in the CRAN universe | Last month when published |
+
+`skipped_unsupported` identifies a check without a configured public lookup or popularity feed. A failed request for a supported registry leaves its data unknown. Popularity lists and package metadata come from the public services at scan time and use the existing TTL caches. [Pub API](https://pub.dev/help/api) · [Hex API](https://hex.pm/docs/api) · [Hackage API](https://hackage.haskell.org/api) · [R-universe API](https://docs.r-universe.dev/browse/api.html)
 
 NuGet search marks an exact ID as verified when its owner holds the reserved prefix. A verified candidate that shares a NuGet owner with its close-name match is excluded from typosquat alerts. Separately owned lookalikes still go through the metadata check. Internal-name collisions still report this ownership evidence because the scan cannot establish who controls the internal source. NuGet Gallery search supplies the download-ordered pages through the v3 service index. [NuGet search metadata](https://learn.microsoft.com/en-us/nuget/api/search-query-service-resource) · [Gallery search implementation](https://github.com/NuGet/NuGetGallery/blob/main/src/NuGet.Services.SearchService.Core/Controllers/SearchController.cs)
 

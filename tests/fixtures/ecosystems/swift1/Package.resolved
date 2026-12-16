@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "object": {
+    "pins": [
+      {
+        "package": "OrbitKit",
+        "repositoryURL": "https://git.example.invalid/synthetic/OrbitKit.git",
+        "state": {
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "version": "1.2.0"
+        }
+      }
+    ]
+  }
+}

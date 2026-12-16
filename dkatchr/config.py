@@ -71,7 +71,7 @@ ATTRIBUTION_CACHE_SCHEMA: int = 1
 # v11: dev scope propagated through yarn.lock / pnpm-lock / Gemfile.lock edges;
 #      Gemfile.lock DEPENDENCIES rows flagged `direct`.
 LOCKFILE_SOURCES = frozenset({"resolved", "lockfile"})
-CACHE_SCHEMA = 17   # selected Go module versions and local replacement coverage
+CACHE_SCHEMA = 18   # additional package managers and project-local vcpkg resolution
 MAVEN_CENTRAL_URL = "https://repo1.maven.org/maven2/"
 MAVEN_POM_RPS = 5
 MAVEN_POM_TIMEOUT = 15
@@ -254,6 +254,21 @@ RUBYGEMS_VERSIONS_URL   = "https://rubygems.org/api/v1/versions/{package}.json"
 PACKAGIST_META_URL      = "https://repo.packagist.org/p2/{package}.json"
 PACKAGIST_DOWNLOADS_URL = "https://packagist.org/packages/{package}.json"
 
+# Public package indexes and their machine-readable ranking endpoints.
+PACKAGE_INDEX_URLS = {
+    "CocoaPods": "https://trunk.cocoapods.org/api/v1/pods/{package}",
+    "Pub": "https://pub.dev/api/packages/{package}",
+    "Hex": "https://hex.pm/api/packages/{package}",
+    "CRAN": "https://cran.r-universe.dev/api/packages/{package}",
+    "Hackage": "https://hackage.haskell.org/package/{package}.json",
+    "ConanCenter": "https://raw.githubusercontent.com/conan-io/conan-center-index/master/recipes/{package}/config.yml",
+    "vcpkg": "https://raw.githubusercontent.com/microsoft/vcpkg/master/versions/{initial}-/{package}.json",
+}
+PUB_RANK_URL = "https://pub.dev/api/search?sort=downloads&page={page}"
+HEX_RANK_URL = "https://hex.pm/api/packages?sort=downloads&page={page}"
+HACKAGE_RANK_URL = "https://hackage.haskell.org/packages/top.json"
+CRAN_RANK_URL = "https://cran.r-universe.dev/api/search?limit={limit}&skip={skip}"
+
 NUGET_SERVICE_INDEX_URL = "https://api.nuget.org/v3/index.json"
 NUGET_SEARCH_PAGE_SIZE = 100
 MAVEN_REPOSITORY_URL = "https://repo1.maven.org/maven2"
@@ -273,6 +288,7 @@ TOP_PACKAGES_CACHE_SCHEMA = 2
 # crates.io's published crawler policy is a HARD 1 req/s — do not raise it.
 # The rest are conservative good-citizen defaults for anonymous API use.
 REGISTRY_META_RPS: dict[str, float] = {
+    **dict.fromkeys(PACKAGE_INDEX_URLS, 2.0),
     "npm":       8.0,
     "PyPI":      8.0,
     "crates.io": 1.0,   # HARD limit per crates.io policy — never raise
@@ -373,6 +389,10 @@ TOP_PACKAGES_NPM_DATA_URL = (
 
 # Provenance shown to consumers of the ranking feed.
 TOP_PACKAGES_SOURCES = {
+    "Pub": PUB_RANK_URL.format(page=1),
+    "Hex": HEX_RANK_URL.format(page=1),
+    "Hackage": HACKAGE_RANK_URL,
+    "CRAN": CRAN_RANK_URL.format(limit=100, skip=0),
     "npm": TOP_PACKAGES_NPM_REGISTRY_URL,
     "PyPI": TOP_PACKAGES_PYPI_URL,
     "crates.io": TOP_PACKAGES_CRATES_URL,

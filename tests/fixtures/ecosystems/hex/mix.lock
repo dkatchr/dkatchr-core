@@ -1,0 +1,9 @@
+%{
+  "orbit": {:hex, :orbit, "2.0.0", "synthetic", [:mix], [
+    {:orbit_leaf_app, "~> 1.0", [hex: :orbit_leaf, repo: "hexpm", optional: false]},
+    {:orbit_optional, "~> 1.1", [hex: :orbit_optional, repo: "hexpm", optional: true]}
+  ], "hexpm", "synthetic"},
+  "orbit_leaf_app": {:hex, :orbit_leaf, "1.2.0", "synthetic", [:rebar3], [], "hexpm", "synthetic"},
+  "orbit_private": {:hex, :orbit_private, "1.0.0", "synthetic", [:mix], [], "fixture"},
+  "orbit_git": {:git, "https://git.example.invalid/synthetic/orbit", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", [branch: "main"]},
+}

@@ -51,7 +51,8 @@ def extract_project_inventory(projects, get_pom, issues, on_progress=None):
     from dkatchr.parsers.gradle import resolve_gradle_project
     from dkatchr.parsers.maven import resolve_maven_project
     from dkatchr.parsers.nuget import resolve_nuget_project
-    resolvers = {"Maven": resolve_maven_project, "Gradle": resolve_gradle_project,
+    from dkatchr.parsers.vcpkg import resolve_project as resolve_vcpkg_project
+    resolvers = {"vcpkg": resolve_vcpkg_project, "Maven": resolve_maven_project, "Gradle": resolve_gradle_project,
                  "NuGet": resolve_nuget_project, "Go": resolve_go_project}
     rows = []
     for fmt, files in projects.items():
@@ -92,7 +93,7 @@ def _to_row(file_path: str, ecosystem: str, dep: dict) -> dict:
     # NOT materialized: absence must never read as public or private).
     # Consumed by the Dependency Confusion Exposure audit check.
     for key in ("requirement", "configurations", "indirect", "origin_path", "replaces",
-                "checksum_confirmed", "retracted"):
+                "checksum_confirmed", "retracted", "registry_baseline", "port_version"):
         if key in dep:
             row[key] = dep[key]
     if dep.get("resolved_url"):
@@ -196,6 +197,12 @@ def dedupe_inventory(inventory: list[dict]) -> list[dict]:
         key = (dep.get("ecosystem", ""), dep.get("package", ""), dep.get("version", ""))
         if dep.get("ecosystem") == "Go":
             key += (dep.get("origin", "registry"), dep.get("origin_path"), dep.get("replaces"))
+        if dep.get("ecosystem") in ("Pub", "Hex", "SwiftURL", "CRAN", "Hackage", "ConanCenter",
+                                    "CocoaPods", "vcpkg"):
+            key += (dep.get("origin", "registry"),)
+        if dep.get("ecosystem") == "vcpkg":
+            # The same minimum in another project is still a declaration.
+            key += (dep.get("version_kind"), dep.get("registry_baseline"), dep.get("port_version", 0))
         groups.setdefault(key, []).append(dep)
 
     rows = []

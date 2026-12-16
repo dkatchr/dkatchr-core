@@ -214,6 +214,7 @@ class Scanner:
                      or is_runtime_source(n.get("path", "")))
             ]
             coverage = InventoryCoverage()
+            coverage.check_package_locks(tree)
             total_manifests = len(manifest_blobs)
             if on_progress:
                 on_progress({"phase": "manifests_found", "full_name": full_name,

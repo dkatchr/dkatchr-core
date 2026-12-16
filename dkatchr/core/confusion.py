@@ -237,7 +237,7 @@ def detect_confusion(
         for dep in inv or []:
             eco = dep.get("ecosystem")
             pkg = dep.get("package")
-            if not eco or not pkg:
+            if not eco or not pkg or dep.get("origin") in ("sdk", "unknown"):
                 continue
             canon = _canon_name(eco, pkg)
             key = (eco, canon)

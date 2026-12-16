@@ -13,11 +13,7 @@ Schema:
                                                 # INTERNAL_VULNERABLE, ORG_BANNED,
                                                 # LICENSE_ISSUE, PRE_CVE. Defaults
                                                 # to empty (displayed as CUSTOM).
-      "<eco>_names": ["pkg1", ...],            # one or more of:
-                                                # npm_names, rubygems_names,
-                                                # maven_names, nuget_names,
-                                                # pypi_names, go_names,
-                                                # cargo_names, composer_names
+      "<eco>_names": ["pkg1", ...],            # see parsers.ECOSYSTEM_NAME_FIELD
       "vulnerable_versions": ["1.2.3", ...],
       "vulnerable_version_patterns": ["^[123]\\."]
     }

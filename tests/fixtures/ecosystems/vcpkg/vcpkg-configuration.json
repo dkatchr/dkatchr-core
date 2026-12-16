@@ -1,0 +1,15 @@
+{
+  "default-registry": {
+    "kind": "builtin",
+    "baseline": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "registries": [
+    {
+      "kind": "filesystem",
+      "path": "../registry",
+      "packages": [
+        "orbit-local*"
+      ]
+    }
+  ]
+}
