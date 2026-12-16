@@ -31,6 +31,13 @@ except ImportError:  # PyYAML builds without libyaml
 from dkatchr.parsers._diagnostics import malformed, unresolved
 from dkatchr.parsers._common import clean_declared_version, declared_dependency, mark_dev_closure
 
+# npm (hosted-git-info) installs https://github.com/owner/repo[#ref] — and the
+# GitLab / Bitbucket equivalents — from git. Any longer path (an /archive/
+# tarball, a release asset) is a plain URL download.
+_HOSTED_GIT_REPO = re.compile(
+    r"^https?://(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org)/[\w.-]+/[\w.-]+/?$", re.I)
+
+
 def _declared_spec_origin(spec: str) -> str | None:
     """Classify a package.json / yarn descriptor spec string.
 
@@ -44,7 +51,8 @@ def _declared_spec_origin(spec: str) -> str | None:
     if s.startswith(("git+", "git://", "git@", "github:", "gitlab:", "bitbucket:")):
         return "git"
     if s.startswith(("http://", "https://")):
-        return "git" if s.split("#", 1)[0].endswith(".git") else "url"
+        base = s.split("#", 1)[0]
+        return "git" if base.endswith(".git") or _HOSTED_GIT_REPO.match(base) else "url"
     if re.match(r"^[a-z][a-z\d+.-]*:", s, re.I) and not s.startswith("npm:"):
         return "unknown"
     return None
