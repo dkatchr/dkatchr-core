@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.2 (unreleased)
+
+- Empty, whitespace-only and BOM-only manifests now contribute zero dependencies and appear in `empty_manifests` on fresh and cached scans. They no longer make inventory coverage incomplete. Unreadable files and malformed non-empty manifests still report failures.
+
 ## 0.9.1 (unreleased)
 
 - Runtime scans now verify NVD candidates against the product, version and update in vulnerable CPE criteria. Unbounded wildcards, missing configurations and platform-only mentions no longer create NVD findings.

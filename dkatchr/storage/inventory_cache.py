@@ -78,7 +78,7 @@ class InventoryCache:
         if (not isinstance(data, dict) or data.get("schema") != CACHE_SCHEMA
                 or not isinstance(data.get("tree_complete"), bool)
                 or not all(isinstance(data.get(k), list)
-                           for k in ("deps", "unreadable_manifests", "unresolved_projects"))):
+                           for k in ("deps", "empty_manifests", "unreadable_manifests", "unresolved_projects"))):
             return None
         retry_after = data.get("retry_after")
         if retry_after is not None and (not isinstance(retry_after, (int, float)) or time.time() >= retry_after):
@@ -86,9 +86,11 @@ class InventoryCache:
         return data
 
     def write(self, owner: str, repo: str, deps: list[dict], *, sha: str | None = None,
-              tree_complete: bool = True, unreadable_manifests=(), unresolved_projects=(), retry=False) -> None:
+              tree_complete: bool = True, empty_manifests=(), unreadable_manifests=(),
+              unresolved_projects=(), retry=False) -> None:
         payload = {"schema": CACHE_SCHEMA, "sha": sha, "deps": deps,
-                   "tree_complete": tree_complete, "unreadable_manifests": unreadable_manifests,
+                   "tree_complete": tree_complete, "empty_manifests": empty_manifests,
+                   "unreadable_manifests": unreadable_manifests,
                    "unresolved_projects": unresolved_projects}
         if retry:
             payload["retry_after"] = time.time() + BUILD_LOOKUP_RETRY_TTL

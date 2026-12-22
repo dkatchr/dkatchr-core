@@ -15,11 +15,11 @@ class _Stream(io.BytesIO):
         self.close()
 
 
-def _tarball(files: dict[str, str]) -> _Stream:
+def _tarball(files: dict[str, str | bytes]) -> _Stream:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for name, text in files.items():
-            data = text.encode()
+            data = text.encode() if isinstance(text, str) else text
             info = tarfile.TarInfo(f"acme-mono-abc123/{name}")
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
@@ -84,3 +84,22 @@ def test_huge_repo_uses_per_file_calls():
     gh = _GitHub(40)
     _scan(gh, size_kb=10 * 1024 * 1024)
     assert gh.tarballs == 0 and len(gh.fetched) == 40
+
+
+def test_tarball_empty_manifests_without_tree_sizes(monkeypatch):
+    monkeypatch.setattr("dkatchr.config.SCAN_TARBALL_MIN_MANIFESTS", 1)
+    gh = _GitHub(0)
+    gh.files = {
+        "app.csproj": b"",
+        "pom.xml": b"\xfe\xff\x00 \x00\n",
+        "package.json": b"\xef\xbb\xbf",
+        "requirements.txt": b"\xff\xfe",
+        "valid/requirements.txt": "sample==1.2",
+        "broken/package.json": "{",
+    }
+    gh.paths = list(gh.files)
+    result = _scan(gh, size_kb=1)
+    assert gh.tarballs == 1 and not gh.fetched
+    assert result["empty_manifests"] == ["app.csproj", "package.json", "pom.xml", "requirements.txt"]
+    assert result["unreadable_manifests"] == [{"path": "broken/package.json", "reason": "parse_failed"}]
+    assert [(r["package"], r["version"]) for r in result["inventory"]] == [("sample", "1.2")]

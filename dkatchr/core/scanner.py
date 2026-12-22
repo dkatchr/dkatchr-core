@@ -39,6 +39,7 @@ from dkatchr.core.rules import apply_rules
 from dkatchr.core.runtime_inventory import expand_image_runtimes
 from dkatchr.core.transitive import expand_transitive
 from dkatchr.logger import log, repo_log
+from dkatchr.manifest_text import decode_manifest, manifest_text
 from dkatchr.parsers import manifest_handler, project_format
 from dkatchr.parsers._diagnostics import collect_issues
 from dkatchr.parsers.runtime import extract_runtime_inventory, is_runtime_source
@@ -111,7 +112,7 @@ class Scanner:
                     fh = tar.extractfile(member)
                     if fh is not None:
                         try:
-                            out[path] = fh.read().decode("utf-8-sig")
+                            out[path] = decode_manifest(fh.read())
                         except UnicodeDecodeError:
                             continue  # retry this member via the contents API
                     if len(out) == len(wanted):
@@ -131,6 +132,7 @@ class Scanner:
             rows:       list[dict],   # rule-matched CSV rows
             inventory:  list[dict],   # full inventory (for OSV pass)
             tree_complete: bool,
+            empty_manifests: list[str],  # successfully read, zero rows
             unreadable_manifests: list[dict],
             unresolved_projects: list[dict],  # path, ecosystem, reason
             from_cache: bool,
@@ -151,6 +153,7 @@ class Scanner:
             "from_cache": False,
             "sha":        None,
             "tree_complete": False,
+            "empty_manifests": [],
             "unreadable_manifests": [],
             "unresolved_projects": [],
             "error":      None,
@@ -186,7 +189,8 @@ class Scanner:
                     and not cached["unreadable_manifests"]
                     and not any(p["reason"] == "no_resolved_version" for p in cached["unresolved_projects"])):
                 inventory = cached["deps"]
-                result.update(tree_complete=True, unresolved_projects=cached["unresolved_projects"])
+                result.update(tree_complete=True, empty_manifests=cached["empty_manifests"],
+                              unresolved_projects=cached["unresolved_projects"])
                 result["from_cache"] = True
 
         # Cold path — fetch tree + manifests
@@ -237,12 +241,19 @@ class Scanner:
                         content = prefetched.get(path)
                         if content is None:
                             content = self.github.fetch_file(owner, name, path, sha)
-                        if content is None or (not content and node.get("size", 1) > 0):
+                        if content == "" and node.get("size", 0) > 0:
                             raise ValueError("Missing file contents")
+                        if content is not None:
+                            content = manifest_text(content)
                     except Exception:
+                        content = None
+
+                    if content is None:
                         coverage.failed(path, "fetch_failed")
                         if fmt:
-                            projects.setdefault(fmt, {})[path] = ""
+                            projects.setdefault(fmt, {})[path] = None
+                    elif not content:
+                        coverage.empty.add(path)
                     else:
                         with collect_issues() as issues:
                             if fmt:

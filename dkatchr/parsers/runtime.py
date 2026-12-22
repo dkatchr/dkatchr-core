@@ -34,6 +34,7 @@ import json
 import os
 import re
 
+from dkatchr.manifest_text import manifest_text
 from dkatchr.parsers._diagnostics import malformed
 from dkatchr.config import (
     THIRD_PARTY_DIRS,
@@ -344,6 +345,7 @@ def _json_rows(path, runtime, content, keys, needle) -> list[dict]:
 
 def extract_runtime_inventory(path: str, content: str) -> list[dict]:
     """Runtime / image rows for one repo file (empty for anything else)."""
+    content = manifest_text(content)
     if not content or not is_runtime_source(path):
         return []
     base = os.path.basename(path)

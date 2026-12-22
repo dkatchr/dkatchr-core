@@ -35,6 +35,7 @@ from dkatchr.config import (
     REACHABILITY_TARBALL_MAX_BYTES,
 )
 from dkatchr.logger import log
+from dkatchr.manifest_text import decode_manifest
 
 
 def _is_bot_author(handle: str | None, name: str | None) -> bool:
@@ -239,7 +240,7 @@ class GitHubClient:
         data = self.get(url).json()
         content = data["content"]
         if data.get("encoding", "base64") == "base64":
-            return base64.b64decode(content).decode("utf-8-sig")
+            return decode_manifest(base64.b64decode(content))
         return content
 
     def _decode_contents(self, owner: str, repo: str, path: str, data: dict) -> str:
@@ -252,7 +253,7 @@ class GitHubClient:
         content  = data.get("content")
         encoding = data.get("encoding", "base64")
         if encoding == "base64" and isinstance(content, str) and (content or not data.get("size")):
-            return base64.b64decode(content).decode("utf-8-sig")
+            return decode_manifest(base64.b64decode(content))
         if encoding == "none" or (not content and data.get("size")):
             blob_sha = data.get("sha")
             if not blob_sha:
