@@ -15,20 +15,28 @@ a key configured EVERY lookup silently failed. A 404 is therefore never cached
 now, and legacy {"not_found": true} sentinels are treated as cache misses and
 re-fetched (they can only have come from that bug).
 
-This module does NOT decide credential risk or parse weaknesses — it only
-returns the raw NVD JSON (or None). Classification logic lives in
-web/services/classification_service.py.
+Single-CVE lookups return the raw NVD JSON. Runtime lookups cache summaries
+only after checking the candidate configurations against the queried version.
 """
 
 import json
+import logging
 import os
 import re
 import time
+from urllib.parse import quote
 
 import requests
 
 from dkatchr.clients.ratelimit import TokenBucket
-from dkatchr.config import DEFAULT_NVD_CPE_TTL, NVD_BASE_URL, NVD_RATE_NO_KEY, NVD_RATE_WITH_KEY
+from dkatchr.config import (
+    DEFAULT_NVD_CPE_TTL,
+    NVD_BASE_URL,
+    NVD_CPE_CACHE_SCHEMA,
+    NVD_RATE_NO_KEY,
+    NVD_RATE_WITH_KEY,
+)
+from dkatchr.core.runtime_versions import nvd_runtime_match
 from dkatchr.logger import log
 
 # NVD's rate budget is expressed per rolling 30-second window; TokenBucket
@@ -134,7 +142,7 @@ class NVDClient:
     def cves_for_product(self, cpe_vendor_product: str, version: str,
                          ttl_seconds: int = DEFAULT_NVD_CPE_TTL) -> list[dict] | None:
         """CVEs whose ANALYSED NVD configuration matches `vendor:product` at
-        `version` (virtualMatchString), as
+        `version` after local verification of virtualMatchString candidates, as
         [{id, summary, published, cvss_score, cvss_vector, cwe_ids, fixed}].
 
         TTL'd per (product, version): NVD analyses CVEs late (many recent ones
@@ -142,15 +150,24 @@ class NVDClient:
         index covers those), so a re-check picks newly analysed ranges up.
         Returns None on failure (never raises).
         """
-        key = re.sub(r"[^A-Za-z0-9._-]", "_", f"{cpe_vendor_product}@{version}")
-        path = os.path.join(self.cache_dir, "nvd_cpe", key + ".json")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        key = f"{quote(cpe_vendor_product, safe='')}@{quote(version, safe='')}"
+        path = os.path.join(self.cache_dir, "nvd_cpe", f"v{NVD_CPE_CACHE_SCHEMA}", key + ".json")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        except OSError:
+            pass  # A read-only cache should not prevent fresh lookups.
         cached = self._read_cache(path)
-        if cached is not None and time.time() - cached.get("fetched_at", 0) < ttl_seconds:
-            return cached.get("cves")
+        fallback = None
+        if isinstance(cached, dict) and isinstance(cached.get("cves"), list):
+            fetched_at = cached.get("fetched_at")
+            if isinstance(fetched_at, (int, float)):
+                fallback = cached["cves"]
+                if time.time() - fetched_at < ttl_seconds:
+                    return fallback
         match = f"cpe:2.3:a:{cpe_vendor_product}:{version}"
         headers = {"apiKey": self.api_key} if self.api_key else {}
         out: list[dict] = []
+        unbounded = 0
         start = 0
         while True:
             data = None
@@ -160,32 +177,45 @@ class NVDClient:
                     resp = requests.get(NVD_BASE_URL, headers=headers, timeout=60, params={
                         "virtualMatchString": match, "resultsPerPage": 2000, "startIndex": start})
                 except requests.RequestException as e:
-                    log(f"[!] NVD product {match}: {e}")
+                    log(f"[!] NVD product lookup failed ({type(e).__name__})")
                     time.sleep(2 ** attempt)
                     continue
                 if resp.status_code in (429, 503) or resp.status_code >= 500:
                     time.sleep(2 ** attempt + 1)
                     continue
                 if resp.status_code != 200:
-                    log(f"[!] NVD product {match}: HTTP {resp.status_code}")
-                    return cached.get("cves") if cached else None
+                    log(f"[!] NVD product lookup returned HTTP {resp.status_code}")
+                    return fallback
                 try:
                     data = resp.json()
                 except ValueError:
-                    return cached.get("cves") if cached else None
+                    return fallback
                 break
-            if data is None:
-                return cached.get("cves") if cached else None
-            for item in data.get("vulnerabilities") or []:
-                out.append(_nvd_summary(item.get("cve") or {}, cpe_vendor_product, version))
-            start += data.get("resultsPerPage") or 0
-            if not data.get("resultsPerPage") or start >= data.get("totalResults", 0):
+            if not isinstance(data, dict) or not isinstance(data.get("vulnerabilities"), list):
+                return fallback
+            for item in data["vulnerabilities"]:
+                cve = item.get("cve") if isinstance(item, dict) else None
+                if not isinstance(cve, dict) or not isinstance(cve.get("id"), str):
+                    continue
+                fixed, skipped = nvd_runtime_match(cve.get("configurations"), cpe_vendor_product, version)
+                unbounded += skipped
+                if fixed is not None:
+                    try:
+                        out.append(_nvd_summary(cve, fixed))
+                    except (AttributeError, TypeError, ValueError):
+                        continue  # Malformed metadata must not discard other verified CVEs.
+            size, total = data.get("resultsPerPage", 0), data.get("totalResults", 0)
+            if not isinstance(size, int) or size < 0 or not isinstance(total, int):
+                return fallback
+            start += size
+            if not size or start >= total:
                 break
+        logging.getLogger(__name__).debug("NVD runtime CPE matches=%d unbounded=%d", len(out), unbounded)
         self._write_cache(path, {"fetched_at": time.time(), "cves": out})
         return out
 
 
-def _nvd_summary(cve: dict, vendor_product: str, version: str) -> dict:
+def _nvd_summary(cve: dict, fixed: list[str]) -> dict:
     desc = next((d.get("value", "") for d in cve.get("descriptions") or [] if d.get("lang") == "en"), "")
     best = None
     metrics = cve.get("metrics") or {}
@@ -196,15 +226,6 @@ def _nvd_summary(cve: dict, vendor_product: str, version: str) -> dict:
                 best = (d["baseScore"], d.get("vectorString"))
         if best:
             break
-    fixed: list[str] = []
-    prefix = f"cpe:2.3:a:{vendor_product}:".lower()
-    for conf in cve.get("configurations") or []:
-        for node in conf.get("nodes") or []:
-            for cm in node.get("cpeMatch") or []:
-                if cm.get("vulnerable") and cm.get("criteria", "").lower().startswith(prefix):
-                    end = cm.get("versionEndExcluding")
-                    if end and end not in fixed:
-                        fixed.append(end)
     cwes = sorted({d.get("value") for w in cve.get("weaknesses") or []
                    for d in w.get("description") or [] if (d.get("value") or "").startswith("CWE-")})
     return {"id": cve.get("id"), "summary": desc[:500], "published": cve.get("published", ""),

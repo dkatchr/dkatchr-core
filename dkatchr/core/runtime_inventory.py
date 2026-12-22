@@ -33,8 +33,8 @@ No I/O: the resolver, advisory and end-of-life lookups are injected.
 import re
 from datetime import date
 
-from dkatchr.clients.cvelist import version_key
 from dkatchr.config import DISTRO_EOL_PRODUCTS, RUNTIMES
+from dkatchr.core.runtime_versions import version_key
 from dkatchr.output.schema import empty_row
 from dkatchr.parsers.runtime import parse_spec
 

@@ -43,18 +43,11 @@ from dkatchr.config import (
     DKATCHR_USER_AGENT,
     RUNTIMES,
 )
+from dkatchr.core.runtime_versions import version_key
 from dkatchr.logger import log
 
 _TAG_DATE = re.compile(r"cve_(\d{4}-\d{2}-\d{2})_(\d{4})Z")
 _NO_VERSION = {"", "0", "*", "n/a", "unspecified", "unknown", "-"}
-
-
-def version_key(v: str) -> list:
-    """Natural-order key: numbers numerically, pre-release words before release."""
-    v = (v or "").strip().lstrip("vV")
-    v = re.split(r"[+]", v, maxsplit=1)[0]
-    parts = [(2, int(t)) if t.isdigit() else (1, t.lower()) for t in re.findall(r"\d+|[A-Za-z]+", v)]
-    return parts + [(1.5,)]
 
 
 def _cmp(a: str, b: str) -> int:
