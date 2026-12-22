@@ -13,3 +13,9 @@ SwiftPM, CocoaPods, Pub, Conan, vcpkg, Hex, Haskell and renv use the normal inve
 Resolve vcpkg manifests, configuration and installed status within the same project. Baselines identify registry revisions. Uninstalled port declarations retain their requirement and appear in project coverage. A Stack snapshot or Swift revision can be pinned while its package list or release version remains unresolved. Coverage records these gaps alongside the usable inventory.
 
 Public metadata and ranked-name feeds have independent capability sets in the registry clients. Keep endpoint definitions and rate limits in `dkatchr/config.py`. Use synthetic lock fixtures under `tests/fixtures/ecosystems/`, scanner coverage tests and offline registry replay to verify these contracts.
+
+## Runtime advisories
+
+Treat NVD `virtualMatchString` results as candidates. Check vulnerable application CPEs locally in `dkatchr/core/runtime_versions.py` using the runtime version ordering shared with CVE.org and runtime findings. Require an exact version with a compatible update or a bounded range. Count unbounded wildcards at debug level. Skip missing configurations and negated branches. An AND requires evidence for every branch from the queried runtime alone. Only matched `versionEndExcluding` values supply fixes.
+
+The NVD product cache stores verified summaries. Bump `NVD_CPE_CACHE_SCHEMA` when matching changes so stale fallback also uses verified results. Keep per-CVE raw lookups independent. Replay synthetic NVD pages offline in `tests/test_nvd_client.py`.

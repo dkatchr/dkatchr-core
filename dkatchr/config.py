@@ -742,6 +742,7 @@ CVELIST_INDEX_SCHEMA = 2   # v2: Oracle 'Oracle Java SE' product + max-affected 
 # NVD version-aware CPE lookups for runtimes (per runtime+version, TTL'd:
 # NVD analyses CVEs late, a re-check picks newly analysed ranges up).
 DEFAULT_NVD_CPE_TTL = int(os.environ.get("DKATCHR_NVD_CPE_TTL", str(24 * 3600)))
+NVD_CPE_CACHE_SCHEMA = 2  # v1 stored unverified virtualMatchString summaries.
 
 # Files that can name a runtime version or a container image (see
 # dkatchr/parsers/runtime.py). YAML deployment manifests are only read when
