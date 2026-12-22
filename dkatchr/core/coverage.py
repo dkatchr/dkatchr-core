@@ -19,6 +19,7 @@ def _key(path, ecosystem, name):
 
 class InventoryCoverage:
     def __init__(self):
+        self.empty: set[str] = set()
         self.unreadable = {}
         self.unresolved = {}
         self.missing = defaultdict(dict)
@@ -103,5 +104,6 @@ class InventoryCoverage:
             for name, reason in names.items():
                 if name is None or _key(path, ecosystem, name) not in locked:
                     self.project(path, reason)
-        return {"unreadable_manifests": [self.unreadable[k] for k in sorted(self.unreadable)],
+        return {"empty_manifests": sorted(self.empty),
+                "unreadable_manifests": [self.unreadable[k] for k in sorted(self.unreadable)],
                 "unresolved_projects": [self.unresolved[key] for key in sorted(self.unresolved)]}

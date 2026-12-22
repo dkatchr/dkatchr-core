@@ -9,6 +9,7 @@ formatting. The old name 'output.py' hid that.
 import os
 
 from dkatchr.config import LOCKFILE_SOURCES
+from dkatchr.manifest_text import manifest_text
 from dkatchr.parsers import manifest_handler, project_ecosystem
 from dkatchr.parsers._common import mark_dev_closure
 from dkatchr.parsers._diagnostics import malformed, report_issue
@@ -23,6 +24,9 @@ def extract_file_inventory(file_path: str, content: str) -> list[dict]:
     handler = manifest_handler(filename)
     if handler is None:
         return []
+    content = manifest_text(content)
+    if not content:
+        return []
     ecosystem, parser = handler
     try:
         return [_to_row(file_path, ecosystem, dep) for dep in parser(content)]
@@ -30,6 +34,18 @@ def extract_file_inventory(file_path: str, content: str) -> list[dict]:
         # Historical callers expect a list. A scanning caller additionally
         # collects the parse failure for the specific file being processed.
         return malformed()
+
+
+def _project_files(files: dict[str, str | None]) -> dict[str, str]:
+    """Omit blank files but retain failed reads as unavailable project inputs."""
+    result = {}
+    for path, content in files.items():
+        if content is None:
+            # Resolvers need to know a referenced file exists but could not be read.
+            result[path] = ""
+        elif text := manifest_text(content):
+            result[path] = text
+    return result
 
 
 def extract_maven_project_inventory(poms: dict[str, str], on_issues=None, *, get_pom=None) -> list[dict]:
@@ -40,7 +56,7 @@ def extract_maven_project_inventory(poms: dict[str, str], on_issues=None, *, get
     (the historical walk)."""
     from dkatchr.parsers.maven import resolve_maven_project
     rows: list[dict] = []
-    for path, deps in resolve_maven_project(poms, on_issues, get_pom=get_pom).items():
+    for path, deps in resolve_maven_project(_project_files(poms), on_issues, get_pom=get_pom).items():
         rows.extend(_to_row(path, "Maven", dep) for dep in deps)
     return rows
 
@@ -55,7 +71,10 @@ def extract_project_inventory(projects, get_pom, issues, on_progress=None):
     resolvers = {"vcpkg": resolve_vcpkg_project, "Maven": resolve_maven_project, "Gradle": resolve_gradle_project,
                  "NuGet": resolve_nuget_project, "Go": resolve_go_project}
     rows = []
-    for fmt, files in projects.items():
+    for fmt, inputs in projects.items():
+        files = _project_files(inputs)
+        if not files:
+            continue
         if on_progress:
             on_progress({"phase": "resolving_projects", "format": fmt, "total": len(files)})
         ecosystem = project_ecosystem(fmt)

@@ -1,5 +1,7 @@
 # Core inventory
 
+Treat successfully read blank manifests as zero-row inputs. Decode BOM-marked UTF-8 and UTF-16 consistently for contents, blobs and tarballs. Check for missing payloads before normalizing text. Skip blank inputs before file, runtime and project parsing. Return their sorted paths in `empty_manifests` on fresh and cached scans without triggering retries. Preserve `fetch_failed` for failed reads and `parse_failed` for malformed non-empty files. Failed project reads retain a placeholder for dependent project diagnostics.
+
 Project resolution and coverage run before repository-wide deduplication. Keep Go graph selection tied to each member's `go` directive and apply workspace selection and replacements before emitting rows. Go 1.17+ registry selections and explicit registry replacement versions are exact. Local Go sources resolve to paths. Checksums can corroborate a selection. Before Go 1.17 (no pruned graph) a go.mod omits most indirect modules, so modules named only by its go.sum are reported once each, at the highest checksummed version, as `inferred`; never drop them silently.
 
 A pom's own `<dependencyManagement>` entries that no declaration claims are reported as `inferred` (`version_source` "managed"): they pin transitives the build may pull. Imported BOMs (`scope` import) are not reported.

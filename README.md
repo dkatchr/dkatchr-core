@@ -67,6 +67,8 @@ Most free SCA tools stop at "does this version have a CVE." dKatchr adds the lay
 | R | `renv.lock` | `CRAN` | Yes | Yes |
 | Runtimes & images | `.ruby-version`, `.nvmrc`, `.node-version`, `.python-version`, `.tool-versions`, `.java-version`, `.sdkmanrc`, `global.json`, `rust-toolchain(.toml)`, `mix.exs`, runtime fields of `go.mod` / `package.json` / `Gemfile` / `composer.json` / `pyproject.toml` / `pom.xml` / `build.gradle` / `*.csproj`, `Dockerfile*`, `docker-compose*.yml`, Kubernetes / Helm YAML, `.github/workflows/*.yml` | Runtime advisory sources | — | — |
 
+A successfully read manifest containing only whitespace, a UTF-8 or UTF-16 byte order mark, or no bytes contributes zero dependencies. Fresh and cached scan results list these paths in `empty_manifests`. They do not trigger an incomplete coverage warning or a retry.
+
 The CLI warns for each repository with incomplete inventory coverage and prints totals even when the findings CSV is empty. If GitHub truncates a recursive tree, dKatchr walks the subtrees at the scanned commit. A failed subtree or manifest read leaves the available inventory usable and triggers a fresh scan at the next run. Binary `bun.lockb` appears as an unresolved project. Committing Bun’s text lockfile enables exact package inventory.
 
 Inventory and finding rows carry `version_kind`. A pin or lockfile entry is `exact`, a declaration reduced to a version candidate is `declared_minimum`, and a transitive resolver result is `inferred`. The `requirement` field preserves the declaration’s version constraint, including its operators.

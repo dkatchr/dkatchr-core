@@ -1,6 +1,8 @@
 """Coverage through the GitHub, scanner, on-disk cache, and CLI entry points."""
 
+import base64
 import threading
+from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE
 from types import SimpleNamespace
 
 from dkatchr.clients.github import GitHubClient
@@ -93,6 +95,94 @@ def test_tree_recovery_splits_only_truncated_subtrees(monkeypatch, tmp_path):
     second = scanner.scan_repo(REPO, "", False)
     assert second["tree_complete"] and not second["from_cache"]
     assert scanner.scan_repo(REPO, "", False)["from_cache"]
+
+
+def test_empty_manifests_skip_parsers_and_survive_cache(tmp_path, monkeypatch):
+    blanks = {
+        f"blank-{i}/{name}": text
+        for i, text in enumerate(("", " \t\r\n", "\ufeff", "\ufeff \n", "\ufffe\t"))
+        for name in ("app.csproj", "pom.xml", "package.json", "requirements.txt")
+    }
+    blanks[".python-version"] = "   "
+    gh = FixtureGitHub({"valid/requirements.txt": "sample==1.2", "valid/pom.xml": "<project/>", **blanks})
+    cache = InventoryCache(str(tmp_path))
+    scanner = Scanner(gh, cache, {})
+    events = []
+
+    # Even parsers that silently accept blanks must never see those paths.
+    from dkatchr.core import scanner as module
+    from unittest.mock import Mock
+    file_parser = Mock(wraps=module.extract_file_inventory)
+    runtime_parser = Mock(wraps=module.extract_runtime_inventory)
+    project_parser = Mock(wraps=module.extract_project_inventory)
+    monkeypatch.setattr(module, "extract_file_inventory", file_parser)
+    monkeypatch.setattr(module, "extract_runtime_inventory", runtime_parser)
+    monkeypatch.setattr(module, "extract_project_inventory", project_parser)
+
+    for warm in (False, True):
+        result = scanner.scan_repo(REPO, "", False, events.append)
+        assert result["from_cache"] is warm
+        assert result["empty_manifests"] == sorted(blanks)
+        assert result["unreadable_manifests"] == result["unresolved_projects"] == []
+        assert [(r["package"], r["version"]) for r in result["inventory"]] == [("sample", "1.2")]
+    assert cache.read("example", "fixture") == result["inventory"]
+    file_parser.assert_called_once_with("valid/requirements.txt", "sample==1.2")
+    assert [call.args[0] for call in runtime_parser.call_args_list] == ["valid/requirements.txt", "valid/pom.xml"]
+    assert project_parser.call_args.args[0] == {"Maven": {"valid/pom.xml": "<project/>"}}
+    assert max(e["fetched"] for e in events if "fetched" in e) == len(gh.files)
+
+
+def test_manifest_bytes_via_contents_and_blob_fallback(tmp_path, monkeypatch):
+    files = {
+        "app.csproj": BOM_UTF16_LE,
+        "pom.xml": BOM_UTF16_BE,
+        "package.json": BOM_UTF8,
+        "requirements.txt": b"",
+        "valid/requirements.txt": BOM_UTF16_BE + "sample==1.2".encode("utf-16-be"),
+        "broken/app.csproj": BOM_UTF16_LE + "<invalid".encode("utf-16-le"),
+        "broken/package.json": BOM_UTF8 + b"{",
+        "broken/pom.xml": b"<invalid",
+        "missing/package.json": b"",
+        "invalid/package.json": b"\xff",
+    }
+    github = GitHubClient(10, 10)
+    tree = [{"path": path, "type": "blob", "size": 10 if path.startswith("missing/") else len(data)}
+            for path, data in files.items()]
+    monkeypatch.setattr(github, "get_branch_sha", lambda *_: "commit")
+    monkeypatch.setattr(github, "get_repo_tree", lambda *_: tree)
+
+    def get(url, params=None):
+        if url.endswith("/contents/pom.xml"):
+            return SimpleNamespace(json=lambda: {"encoding": "none", "sha": "blob", "size": 2})
+        path = "pom.xml" if url.endswith("/git/blobs/blob") else url.split("/contents/")[1]
+        return SimpleNamespace(json=lambda: {"content": base64.b64encode(files[path]).decode()})
+
+    monkeypatch.setattr(github, "get", get)
+    result = Scanner(github, InventoryCache(str(tmp_path)), {}).scan_repo(REPO, "", True)
+    assert result["empty_manifests"] == ["app.csproj", "package.json", "pom.xml", "requirements.txt"]
+    assert [(r["package"], r["version"]) for r in result["inventory"]] == [("sample", "1.2")]
+    assert result["unreadable_manifests"] == [
+        {"path": "broken/app.csproj", "reason": "parse_failed"},
+        {"path": "broken/package.json", "reason": "parse_failed"},
+        {"path": "broken/pom.xml", "reason": "parse_failed"},
+        {"path": "invalid/package.json", "reason": "fetch_failed"},
+        {"path": "missing/package.json", "reason": "fetch_failed"},
+    ]
+
+
+def test_direct_inventory_readers_skip_blank_text():
+    from dkatchr.core.inventory import extract_file_inventory, extract_maven_project_inventory, extract_project_inventory
+    from dkatchr.parsers._diagnostics import collect_issues
+    from dkatchr.parsers.runtime import extract_runtime_inventory
+
+    issues = []
+    with collect_issues() as parsed:
+        assert extract_file_inventory("package.json", "\ufeff \t") == []
+        assert extract_runtime_inventory("package.json", "\ufeff \t") == []
+    assert not parsed.malformed
+    assert extract_maven_project_inventory({"pom.xml": "\ufeff"}, issues) == []
+    assert extract_project_inventory({"NuGet": {"app.csproj": "  "}}, None, issues) == []
+    assert issues == []
 
 
 def test_failed_fetch_and_parse_survive_cache_then_recover(tmp_path):
