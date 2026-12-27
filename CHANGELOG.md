@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.3 (unreleased)
+
+- OSV scans now pick up edited advisories, including new backport fixes. Full records refresh on use when a batch reports a newer revision or after seven days by default (`DKATCHR_OSV_RECORD_MAX_AGE` in seconds). Existing records refresh on first use after upgrading. A failed refresh leaves the cached advisory available.
+
 ## 0.9.2 (unreleased)
 
 - Empty, whitespace-only and BOM-only manifests now contribute zero dependencies and appear in `empty_manifests` on fresh and cached scans. They no longer make inventory coverage incomplete. Unreadable files and malformed non-empty manifests still report failures.

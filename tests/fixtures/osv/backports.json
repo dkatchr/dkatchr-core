@@ -1,0 +1,16 @@
+{
+  "id": "EXAMPLE-2026-001",
+  "modified": "2026-06-05T12:00:00.123456Z",
+  "summary": "Synthetic advisory with fixes on four release lines",
+  "affected": [
+    {
+      "package": {"ecosystem": "npm", "name": "example-library"},
+      "ranges": [
+        {"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.4.9"}]},
+        {"type": "SEMVER", "events": [{"introduced": "2.0.0"}, {"fixed": "2.3.7"}]},
+        {"type": "SEMVER", "events": [{"introduced": "3.0.0"}, {"fixed": "3.2.6"}]},
+        {"type": "SEMVER", "events": [{"introduced": "4.0.0"}, {"fixed": "4.0.5"}]}
+      ]
+    }
+  ]
+}

@@ -16,6 +16,10 @@ Resolve vcpkg manifests, configuration and installed status within the same proj
 
 Public metadata and ranked-name feeds have independent capability sets in the registry clients. Keep endpoint definitions and rate limits in `dkatchr/config.py`. Use synthetic lock fixtures under `tests/fixtures/ecosystems/`, scanner coverage tests and offline registry replay to verify these contracts.
 
+## OSV advisories
+
+Keep the ID list interface shared by dependency and runtime scans. In `dkatchr/clients/osv.py`, retain the newest batch `modified` per ID across tuples and persist it alongside the IDs. Compare it with the full record's own `modified`. Measure `OSV_RECORD_MAX_AGE` from the last successful fetch. Revalidate old `OSV_RECORD_CACHE_SCHEMA` entries on use only. Preserve stale data on failure, log once and retry on the next lookup. Replay synthetic batch and detail responses offline in `tests/test_osv_client.py`.
+
 ## Runtime advisories
 
 Treat NVD `virtualMatchString` results as candidates. Check vulnerable application CPEs locally in `dkatchr/core/runtime_versions.py` using the runtime version ordering shared with CVE.org and runtime findings. Require an exact version with a compatible update or a bounded range. Count unbounded wildcards at debug level. Skip missing configurations and negated branches. An AND requires evidence for every branch from the queried runtime alone. Only matched `versionEndExcluding` values supply fixes.
