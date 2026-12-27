@@ -124,6 +124,8 @@ DEFAULT_CACHE_DIR = os.path.abspath(os.path.join(os.getcwd(), "data", "cache"))
 OSV_API_BASE     = "https://api.osv.dev/v1"
 OSV_BATCH_SIZE   = 1000
 OSV_DEFAULT_TTL  = 24 * 3600  # seconds — TTL for (eco, pkg, ver) → IDs map
+OSV_RECORD_CACHE_SCHEMA = 2  # v1 stored raw records with no fetch time
+OSV_RECORD_MAX_AGE = int(os.environ.get("DKATCHR_OSV_RECORD_MAX_AGE", str(7 * 24 * 3600)))
 
 # ---- CISA KEV (Known Exploited Vulnerabilities) ----------------------------
 KEV_CATALOG_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
@@ -301,8 +303,7 @@ REGISTRY_META_RPS: dict[str, float] = {
 REGISTRY_META_TIMEOUT = 15  # seconds — per metadata HTTP request
 
 # TTL'd file cache at {CACHE_DIR}/registry_meta/, keyed (ecosystem, name, optional version).
-# Deliberately TTL'd like EPSS/KEV, NOT permanent like the NVD/OSV-verdict
-# caches: a squatted package can appear tomorrow, and a 404 cached as
+# Deliberately TTL'd like EPSS/KEV. A squatted package can appear tomorrow, and a 404 cached as
 # exists=false can become a claimed name. 7 days default, env-tunable.
 DEFAULT_REGISTRY_META_TTL = int(
     os.environ.get("DKATCHR_REGISTRY_META_TTL", str(7 * 24 * 3600))

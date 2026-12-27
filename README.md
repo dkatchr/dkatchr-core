@@ -230,9 +230,14 @@ Key ones to know:
 | `DKATCHR_GITHUB_RPS` / `DKATCHR_GITHUB_BURST` | GitHub API rate cap (default tuned for the 5,000 req/hr authenticated budget). |
 | `DKATCHR_OSV_RPS` / `DKATCHR_OSV_BURST` | OSV.dev API rate cap. |
 | `DKATCHR_WORKERS` | Per-repo parallelism. |
-| `DKATCHR_OSV_TTL` / `DKATCHR_KEV_TTL` | Cache freshness windows for the respective data sources. |
+| `DKATCHR_OSV_RECORD_MAX_AGE` | Seconds before a full OSV advisory is due for refresh. Defaults to 604800 (7 days). |
+| `DKATCHR_KEV_TTL` | Cache freshness window for the KEV catalog. |
 
 ## Caching
+
+OSV package and version lookups are cached for 24 hours by default (`--osv-ttl`). When a [batch response](https://github.com/google/osv.dev/blob/master/docs/api/post-v1-querybatch.md) reports a newer `modified` timestamp, dKatchr fetches the full advisory on its next use. This picks up changes such as fixes backported to older release lines. Full records also refresh on use after seven days by default, even without another batch lookup.
+
+After upgrading, dKatchr rechecks older cache files as scans use them. If OSV is unavailable, the scan uses the last cached advisory and retries on the next lookup. You can leave the cache in place.
 
 Every external data source (OSV, KEV, EPSS, ExploitDB, Metasploit, registry metadata, top-package feeds, per-repo inventory) is cached to disk under `--cache-dir` (default `./data/cache`). If you suspect stale data or change parser logic locally:
 
