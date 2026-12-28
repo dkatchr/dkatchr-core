@@ -37,6 +37,15 @@ def declared_dependency(name: str, requirement: str, version: str, *, exact: boo
             "requirement": requirement, "version_kind": "exact" if exact else "declared_minimum"}
 
 
+def merge_conditions(kept: dict, other: dict) -> None:
+    """A package version is conditional only if every path to it is."""
+    if not other.get("conditional"):
+        kept.pop("conditional", None)
+    elif kept.get("conditional"):
+        paths = set(kept["conditional"].split(" | ")) | set(other["conditional"].split(" | "))
+        kept["conditional"] = " | ".join(sorted(paths))
+
+
 def mark_dev_closure(rows: list[dict], runtime: set[str], dev: set[str]) -> None:
     """A package is dev-only if dev roots reach it and no runtime root does."""
     graph: dict[str, set[str]] = {}

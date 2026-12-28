@@ -71,7 +71,7 @@ ATTRIBUTION_CACHE_SCHEMA: int = 1
 # v11: dev scope propagated through yarn.lock / pnpm-lock / Gemfile.lock edges;
 #      Gemfile.lock DEPENDENCIES rows flagged `direct`.
 LOCKFILE_SOURCES = frozenset({"resolved", "lockfile"})
-CACHE_SCHEMA = 19   # distinguish successfully read empty manifests from failures
+CACHE_SCHEMA = 20   # preserve conditional Maven profiles through transitive expansion
 MAVEN_CENTRAL_URL = "https://repo1.maven.org/maven2/"
 MAVEN_POM_RPS = 5
 MAVEN_POM_TIMEOUT = 15

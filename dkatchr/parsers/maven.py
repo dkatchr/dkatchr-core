@@ -5,7 +5,9 @@ import re
 import xml.etree.ElementTree as ET
 
 from dkatchr.config import BUILD_MODEL_MAX_DEPTH, MAVEN_POM_MAX_FETCHES
-from dkatchr.parsers._common import declared_dependency, declared_version, strip_xml_namespace, substitute_properties
+from dkatchr.parsers._common import (
+    declared_dependency, declared_version, merge_conditions, strip_xml_namespace, substitute_properties,
+)
 from dkatchr.parsers._diagnostics import report_issue
 from dkatchr.parsers.gradle import from_gradle_lockfile as from_gradle_lockfile  # compatibility
 
@@ -27,21 +29,19 @@ def _child(elem, name: str):
     return None
 
 
-def _read_pom(text: str) -> dict | None:
-    """The parts of a pom the effective-model resolution needs. None on bad XML."""
-    try:
-        root = ET.fromstring(text)
-    except (ET.ParseError, ValueError, LookupError):
-        return None
-    if strip_xml_namespace(root.tag) != "project":
-        return None
-    parent = _child(root, "parent")
-    par = None
-    if parent is not None:
-        par = {"g": _child_text(parent, "groupId"), "a": _child_text(parent, "artifactId"),
-               "v": _child_text(parent, "version"),
-               "rel": ("../pom.xml" if _child(parent, "relativePath") is None else
-                       _child_text(parent, "relativePath") or "")}
+def _profile_condition(profile) -> str:
+    activation = _child(profile, "activation")
+    kinds = []
+    if activation is not None:
+        if (_child_text(activation, "activeByDefault") or "").lower() == "true":
+            return ""
+        kinds = sorted({strip_xml_namespace(child.tag) for child in activation} - {"activeByDefault"})
+    label = f"profile:{_child_text(profile, 'id') or 'unknown'}"
+    return f"{label} ({', '.join(kinds)})" if kinds else label
+
+
+def _section(root) -> dict:
+    """Read declarations in one scope, including nested plugin dependencies."""
     props: dict[str, str] = {}
     pe = _child(root, "properties")
     if pe is not None:
@@ -68,10 +68,42 @@ def _read_pom(text: str) -> dict | None:
             continue
         deps.append({"g": _child_text(d, "groupId"), "a": _child_text(d, "artifactId"),
                      "v": _child_text(d, "version"), "scope": _child_text(d, "scope")})
+    return {"props": props, "managed": managed, "deps": deps}
+
+
+def _read_pom(text: str) -> dict | None:
+    """The parts of a pom the effective-model resolution needs. None on bad XML."""
+    try:
+        root = ET.fromstring(text)
+    except (ET.ParseError, ValueError, LookupError):
+        return None
+    if strip_xml_namespace(root.tag) != "project":
+        return None
+    parent = _child(root, "parent")
+    par = None
+    if parent is not None:
+        par = {"g": _child_text(parent, "groupId"), "a": _child_text(parent, "artifactId"),
+               "v": _child_text(parent, "version"),
+               "rel": ("../pom.xml" if _child(parent, "relativePath") is None else
+                       _child_text(parent, "relativePath") or "")}
+    # Detach profiles before walking nested declarations in the base project.
+    profiles = []
+    for child in list(root):
+        if strip_xml_namespace(child.tag) == "profiles":
+            root.remove(child)
+            profiles.extend(p for p in child if strip_xml_namespace(p.tag) == "profile")
+    base = _section(root)
+    sections = [("", base)]
+    for profile in profiles:
+        condition = _profile_condition(profile)
+        section = _section(profile)
+        if not condition:
+            base["props"].update(section["props"])
+        sections.append((condition, section))
     return {"g": _child_text(root, "groupId") or (par or {}).get("g"),
             "a": _child_text(root, "artifactId"),
             "v": _child_text(root, "version") or (par or {}).get("v"),
-            "parent": par, "props": props, "managed": managed, "deps": deps}
+            "parent": par, "props": base["props"], "sections": sections}
 
 
 def _substitute(value: str | None, props: dict[str, str]) -> str:
@@ -171,24 +203,29 @@ def resolve_maven_project(poms: dict[str, str], on_issues=None, *, get_pom=None)
 
         # Maven assembles inheritance before interpolating property references.
         # In particular a child can override the version of its parent's BOM.
-        props, managed, imports, deps = {}, {}, {}, {}
+        props, managed, imports, deps, own_pins = {}, {}, {}, {}, {}
         for model in reversed(chain):
             props = _base_props(model, props)
         for model in reversed(chain):
             # A parent's project.version denotes that parent's own version.
             context = _base_props(model, props)
             context.update({k: props[k] for k in model["props"]})
-            for entry in model["managed"]:
-                g, a, v = (_substitute(entry[k], context) for k in ("g", "a", "v"))
-                if entry["scope"] == "import" and entry["type"] == "pom":
-                    imports[g, a] = {"g": g, "a": a, "v": v}
-                else:
-                    managed[g, a] = v
-            for dep in model["deps"]:
-                item = {k: _substitute(v, context) for k, v in dep.items()}
-                deps[item["g"], item["a"]] = item
+            for condition, section in model["sections"]:
+                # Profile-local overrides must never supply a default version.
+                values = context | section["props"] if condition else context
+                for entry in section["managed"]:
+                    g, a, v = (_substitute(entry[k], values) for k in ("g", "a", "v"))
+                    if entry["scope"] == "import" and entry["type"] == "pom":
+                        imports[g, a, condition] = {"g": g, "a": a, "v": v}
+                    else:
+                        managed.setdefault((g, a), {})[condition] = v
+                        if model is chain[0] and entry["scope"] != "import":
+                            own_pins[g, a, condition] = entry["scope"]
+                for dep in section["deps"]:
+                    item = {k: _substitute(v, values) for k, v in dep.items()}
+                    deps[item["g"], item["a"], condition] = item
 
-        for ref in imports.values():
+        for (_, _, condition), ref in imports.items():
             bom = locate(ref, {})
             if bom is None:
                 problems.add("Imported BOM unavailable")
@@ -196,11 +233,13 @@ def resolve_maven_project(poms: dict[str, str], on_issues=None, *, get_pom=None)
             if bom in seen or len(seen) >= BUILD_MODEL_MAX_DEPTH:
                 problems.add("Parent or BOM cycle or depth limit")
                 continue
-            bom_managed, _, errors = resolve(bom, seen)
+            bom_managed, _, _, errors = resolve(bom, seen)
             problems.update(errors)
-            for name, version in bom_managed.items():
-                managed.setdefault(name, version)
-        result = managed, deps.values(), problems
+            for name, pins in bom_managed.items():
+                for source, version in pins.items():
+                    required = " & ".join(dict.fromkeys(filter(None, (condition, source))))
+                    managed.setdefault(name, {}).setdefault(required, version)
+        result = managed, deps, own_pins, problems
         if "Parent or BOM cycle or depth limit" not in problems:
             cache[key] = result
         return result
@@ -209,39 +248,61 @@ def resolve_maven_project(poms: dict[str, str], on_issues=None, *, get_pom=None)
     for path in poms:
         if path not in models:
             continue
-        managed, declarations, problems = resolve(path, frozenset())
+        managed, declarations, own_pins, problems = resolve(path, frozenset())
         for problem in sorted(problems):
             report_issue(on_issues, path, "Maven", problem)
         rows = {}
-        for dep in declarations:
-            g, a = dep["g"], dep["a"]
-            requirement = dep["v"] or managed.get((g, a), "")
+        claimed = set()
+
+        def emit(g, a, requirement, scope, condition, *, inferred=False):
             version = declared_version(requirement)
+            if not version or version in ("LATEST", "RELEASE"):
+                if not inferred:
+                    report_issue(on_issues, path, "Maven", f"Unresolved dependency version for {g}:{a}",
+                                 missing=f"{g}:{a}")
+                return
+            row = declared_dependency(f"{g}:{a}", requirement, version,
+                                      exact=requirement in (version, f"[{version}]"))
+            if inferred:
+                row.update(version_kind="inferred", version_source="managed", indirect=True)
+            else:
+                claimed.add((g, a, condition))
+            if scope == "test":
+                row["scope"] = "dev"
+            if condition:
+                row["conditional"] = condition
+            existing = rows.get((g, a, version))
+            # An inferred pin cannot replace a declaration or make a
+            # profile-only declaration look like a default dependency.
+            if inferred and existing and existing["version_source"] == "declared":
+                return
+            if existing is None or (not condition and existing.get("conditional")):
+                rows[g, a, version] = row
+            else:
+                if condition and existing.get("conditional") and scope != "test":
+                    existing.pop("scope", None)
+                merge_conditions(existing, row)
+
+        for (g, a, condition), dep in declarations.items():
             if not all(re.fullmatch(r"[\w.-]+", part) for part in (g, a)):
                 report_issue(on_issues, path, "Maven", "Unresolved Maven dependency coordinate")
                 continue
-            if not version or version in ("LATEST", "RELEASE"):
-                report_issue(on_issues, path, "Maven", f"Unresolved dependency version for {g}:{a}", missing=f"{g}:{a}")
+            pins = managed.get((g, a), {})
+            requirement = dep["v"] or pins.get(condition, pins.get("", ""))
+            emit(g, a, requirement, dep["scope"], condition)
+            # A versionless base declaration can resolve differently under a
+            # profile. Keep those versions separate from its default pin.
+            if not condition and not dep["v"]:
+                for source, version in pins.items():
+                    if source and (g, a, source) not in declarations:
+                        emit(g, a, version, dep["scope"], source)
+
+        # Only this POM's unclaimed pins are inferred. Imported BOMs can
+        # manage whole platforms and never contribute standalone rows.
+        for (g, a, condition), scope in own_pins.items():
+            if (g, a, condition) in claimed or not all(re.fullmatch(r"[\w.-]+", part) for part in (g, a)):
                 continue
-            row = declared_dependency(f"{g}:{a}", requirement, version,
-                                      exact=requirement in (version, f"[{version}]"))
-            if dep["scope"] == "test":
-                row["scope"] = "dev"
-            rows[g, a] = row
-        # A pom's own <dependencyManagement> pins transitives the build may pull in (imported BOMs are
-        # excluded: they manage whole platforms). Report each unclaimed pin as an inferred version.
-        for entry in models[path]["managed"]:
-            g, a = entry["g"], entry["a"]
-            if entry.get("scope") == "import" or (g, a) in rows or not all(re.fullmatch(r"[\w.-]+", part or "") for part in (g, a)):
-                continue
-            version = declared_version(managed.get((g, a), ""))
-            if not version or version in ("LATEST", "RELEASE"):
-                continue
-            row = declared_dependency(f"{g}:{a}", managed[(g, a)], version, exact=False)
-            row.update(version_kind="inferred", version_source="managed", indirect=True)
-            if entry.get("scope") == "test":
-                row["scope"] = "dev"
-            rows[g, a] = row
+            emit(g, a, managed[g, a][condition], scope, condition, inferred=True)
         out[path] = list(rows.values())
     return out
 
