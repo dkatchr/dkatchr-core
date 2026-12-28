@@ -3,9 +3,10 @@ import io
 import tarfile
 
 import ahocorasick
+import pytest
 
 from dkatchr.core.reachability import _grep_tar_stream, _is_third_party
-from dkatchr.parsers.runtime import is_runtime_source
+from dkatchr.parsers.runtime import extract_runtime_inventory, is_runtime_source
 
 
 def _tar(files):
@@ -47,3 +48,25 @@ def test_vendored_import_does_not_count():
 def test_runtime_parser_uses_the_shared_list():
     assert not is_runtime_source("node_modules/x/package.json")
     assert is_runtime_source("package.json")
+
+
+@pytest.mark.parametrize("folder", [
+    "wwwroot/lib", "wwwroot/libs", "public/vendor", "static/vendor",
+    "assets/vendor", "web/vendor", "bower_components", "jspm_packages",
+])
+def test_static_asset_runtime_declarations_are_ignored(folder):
+    for prefix in ("", "apps/site/"):
+        path = f"{prefix}{folder}/sample-widget"
+        assert not is_runtime_source(f"{path}/package.json")
+        assert not is_runtime_source(f"{path}/.node-version")
+        assert extract_runtime_inventory(f"{path}/package.json", '{"engines":{"node":">=4.0.0"}}') == []
+
+
+@pytest.mark.parametrize("folder", [
+    "apps/site", "lib", "libs", "apps/site/wwwroot", "wwwroot/library",
+    "wwwroot/app/lib", "mywwwroot/libs", "public/vendor-tools",
+])
+def test_app_manifests_still_supply_runtimes(folder):
+    path = f"{folder}/package.json"
+    rows = extract_runtime_inventory(path, '{"engines":{"node":"22.1.0"}}')
+    assert [(row["package"], row["version"]) for row in rows] == [("node", "22.1.0")]

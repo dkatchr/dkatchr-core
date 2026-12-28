@@ -37,11 +37,12 @@ import re
 from dkatchr.manifest_text import manifest_text
 from dkatchr.parsers._diagnostics import malformed
 from dkatchr.config import (
-    THIRD_PARTY_DIRS,
     IMAGE_REGISTRY_DEFAULT,
     RUNTIME_DEPLOY_PATH_HINTS,
+    RUNTIME_VENDORED_PATHS,
     RUNTIME_VERSION_FILES,
     RUNTIMES,
+    THIRD_PARTY_DIRS,
 )
 
 _NUM = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
@@ -58,15 +59,12 @@ _PROJECT = (".csproj", ".fsproj", ".vbproj")
 
 # ---- file selection -----------------------------------------------------------
 
-# Third-party code vendored into the repo: a dependency's package.json
-# `engines` or go.mod `go` line says what THAT library supports, not what this
-# repo runs on.
-_THIRD_PARTY_DIRS = THIRD_PARTY_DIRS
-
-
 def is_runtime_source(path: str) -> bool:
     """True when this repo path can name a runtime version or a container image."""
-    if _THIRD_PARTY_DIRS & set(path.split("/")[:-1]):
+    if THIRD_PARTY_DIRS & set(path.split("/")[:-1]):
+        return False
+    # Require complete, adjacent directory names at any depth in a monorepo.
+    if any(f"/{folder}/" in f"/{path}" for folder in RUNTIME_VENDORED_PATHS):
         return False
     base = os.path.basename(path)
     if base in RUNTIME_VERSION_FILES or base.endswith(_PROJECT):

@@ -71,7 +71,7 @@ ATTRIBUTION_CACHE_SCHEMA: int = 1
 # v11: dev scope propagated through yarn.lock / pnpm-lock / Gemfile.lock edges;
 #      Gemfile.lock DEPENDENCIES rows flagged `direct`.
 LOCKFILE_SOURCES = frozenset({"resolved", "lockfile"})
-CACHE_SCHEMA = 20   # preserve conditional Maven profiles through transitive expansion
+CACHE_SCHEMA = 21   # ignore runtime declarations in vendored static assets
 MAVEN_CENTRAL_URL = "https://repo1.maven.org/maven2/"
 MAVEN_POM_RPS = 5
 MAVEN_POM_TIMEOUT = 15
@@ -112,6 +112,9 @@ THIRD_PARTY_DIRS: frozenset[str] = frozenset({
     "node_modules", "vendor", "bower_components", "site-packages", ".venv", "venv",
     "third_party", "third-party", "jspm_packages", ".bundle",
 })
+# Only these directory combinations identify vendored static assets for runtime
+# detection. A standalone lib/ or libs/ can contain application projects.
+RUNTIME_VENDORED_PATHS = ("wwwroot/lib", "wwwroot/libs")
 
 # Cache directory — anchored to CWD by default. Override via --cache-dir.
 # Lives under data/cache to match the web layer (web/settings.py CACHE_DIR) and
