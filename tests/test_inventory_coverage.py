@@ -97,6 +97,23 @@ def test_tree_recovery_splits_only_truncated_subtrees(monkeypatch, tmp_path):
     assert scanner.scan_repo(REPO, "", False)["from_cache"]
 
 
+def test_vendored_manifest_keeps_dependencies_but_only_app_supplies_runtime(tmp_path):
+    app = "apps/site/package.json"
+    widget = "apps/site/wwwroot/lib/sample-widget/package.json"
+    github = FixtureGitHub({
+        app: '{"engines":{"node":"22.1.0"}}',
+        widget: '{"engines":{"node":">=4.0.0"},"dependencies":{"sample-helper":"1.2.3"}}',
+    })
+    scanner = Scanner(github, InventoryCache(str(tmp_path)), {})
+    for warm in (False, True):
+        result = scanner.scan_repo(REPO, "", False)
+        assert result["from_cache"] is warm
+        assert {(r["file"], r["package"], r["version"]) for r in result["inventory"]} == {
+            (app, "node", "22.1.0"),
+            (widget, "sample-helper", "1.2.3"),
+        }
+
+
 def test_empty_manifests_skip_parsers_and_survive_cache(tmp_path, monkeypatch):
     blanks = {
         f"blank-{i}/{name}": text
