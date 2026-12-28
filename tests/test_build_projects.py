@@ -5,7 +5,7 @@ import pytest
 import requests
 
 from dkatchr.clients.maven_pom import MavenPomClient
-from dkatchr.core.inventory import extract_file_inventory
+from dkatchr.core.inventory import extract_file_inventory, extract_maven_project_inventory
 from dkatchr.core.scanner import Scanner
 from dkatchr.parsers.go import resolve_go_project
 from dkatchr.parsers.gradle import resolve_gradle_project
@@ -84,6 +84,79 @@ def _dep(name, version="", extra=""):
 
 def _managed(*deps):
     return "<dependencyManagement><dependencies>" + "".join(deps) + "</dependencies></dependencyManagement>"
+
+
+def _profile(name, body, activation=""):
+    return f"<profile><id>{name}</id>{activation}{body}</profile>"
+
+
+@pytest.mark.parametrize(("activation", "condition"), [
+    ("", "profile:extra"),
+    ("<activeByDefault>false</activeByDefault>", "profile:extra"),
+    ("<activeByDefault> true </activeByDefault>", None),
+    ("<property><name>enabled</name></property>", "profile:extra (property)"),
+    ("<jdk>[17,)</jdk>", "profile:extra (jdk)"),
+    ("<os><family>unix</family></os>", "profile:extra (os)"),
+    ("<file><exists>flag</exists></file>", "profile:extra (file)"),
+    ("<jdk>21</jdk><property><name>enabled</name></property>", "profile:extra (jdk, property)"),
+    ("<unknown/>", "profile:extra (unknown)"),
+])
+def test_maven_profile_activation_for_declarations_and_pins(activation, condition):
+    activation = f"<activation>{activation}</activation>" if activation else ""
+    body = ("<properties><rev>2</rev></properties>"
+            + _managed(_dep("lib", "${rev}"), _dep("pin", "3"))
+            + "<dependencies>" + _dep("lib", extra="<scope>test</scope>") + "</dependencies>"
+            + "<build><plugins><plugin><dependencies>" + _dep("tool", "4")
+            + "</dependencies></plugin></plugins></build>")
+    pom = _pom("app", "<profiles>" + _profile("extra", body, activation) + "</profiles>")
+    pom = pom.replace("<project>", '<project xmlns="urn:example:pom">')
+    rows = extract_maven_project_inventory({"pom.xml": pom})
+    assert rows == extract_file_inventory("pom.xml", pom)
+    assert versions(rows) == {("fixture:lib", "2"), ("fixture:pin", "3"), ("fixture:tool", "4")}
+    assert all(r.get("conditional") == condition for r in rows)
+    by_name = {r["package"]: r for r in rows}
+    assert by_name["fixture:lib"]["scope"] == "dev"
+    assert by_name["fixture:lib"]["version_source"] == "declared"
+    assert by_name["fixture:pin"]["version_source"] == "managed"
+    assert by_name["fixture:pin"]["indirect"] is True
+
+
+def test_maven_profile_management_and_properties_do_not_replace_default_versions():
+    base = ("<properties><rev>1</rev></properties>" + _managed(_dep("lib", "${rev}"), _dep("shared", "5"))
+            + "<dependencies>" + _dep("lib") + _dep("always", "1") + "</dependencies>")
+    optional = ("<properties><rev>2</rev></properties>" + _managed(_dep("lib", "${rev}"))
+                + "<dependencies>" + _dep("always", "1") + _dep("shared") + "</dependencies>")
+    pom = _pom("app", base + "<profiles>" + _profile("extra", optional) + "</profiles>")
+    rows = extract_file_inventory("pom.xml", pom)
+    assert {(r["package"], r["version"], r.get("conditional")) for r in rows} == {
+        ("fixture:lib", "1", None), ("fixture:lib", "2", "profile:extra"),
+        ("fixture:always", "1", None), ("fixture:shared", "5", "profile:extra")}
+    assert all(r["version_source"] == "declared" for r in rows)
+
+
+def test_maven_inherited_profiles_and_conditional_bom():
+    platform = _pom("platform", _managed(_dep("api", "2"), _dep("unused", "9")))
+    optional = (_managed(_dep("platform", "1", "<type>pom</type><scope>import</scope>"))
+                + "<dependencies>" + _dep("api") + _dep("lib", "1") + "</dependencies>")
+    parent = _pom("parent", "<profiles>" + _profile("extra", optional) + "</profiles>")
+    child = _pom("child", "<parent>" + _ref("parent", "1") + "</parent><dependencies>"
+                 + _dep("lib", "1") + "</dependencies>")
+    issues = []
+    rows = resolve_maven_project({"pom.xml": parent, "child/pom.xml": child}, issues,
+                                 get_pom=lambda *gav: platform)
+    assert not issues
+    assert all(r["conditional"] == "profile:extra" for r in rows["pom.xml"])
+    assert {(r["package"], r["version"], r.get("conditional")) for r in rows["child/pom.xml"]} == {
+        ("fixture:api", "2", "profile:extra"), ("fixture:lib", "1", None)}
+
+
+def test_maven_profile_pin_cannot_resolve_a_missing_default_version():
+    base = "<dependencies>" + _dep("lib") + "</dependencies>"
+    pom = _pom("app", base + "<profiles>" + _profile("extra", _managed(_dep("lib", "2"))) + "</profiles>")
+    issues = []
+    row, = extract_maven_project_inventory({"pom.xml": pom}, issues)
+    assert (row["version"], row["conditional"]) == ("2", "profile:extra")
+    assert [i["reason"] for i in issues] == ["Unresolved dependency version for fixture:lib"]
 
 
 def _external_project():

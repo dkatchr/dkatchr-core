@@ -24,6 +24,8 @@ Rules:
   * Added rows: version_source "transitive", the first root's manifest as
     `file`, `depends_on` from the graph (feeds dependency-graph reachability),
     scope "dev" only when every root that reaches the package is dev-only.
+    Profile-only paths carry their conditions unless a default path also
+    reaches the same version.
   * Root rows with no edges get the root's direct dependencies as
     `depends_on`, so Maven/NuGet/npm manifests gain graph edges too.
 
@@ -35,6 +37,7 @@ import re
 from typing import Callable
 
 from dkatchr.config import LOCKFILE_SOURCES
+from dkatchr.parsers._common import merge_conditions
 
 _EXACTISH = re.compile(r"^[0-9][0-9A-Za-z.+_-]*$")
 
@@ -57,11 +60,11 @@ def expand_transitive(
     """New inventory rows for the transitive packages of unlocked manifests.
     May also set `depends_on` on root rows in place (edges only, never data)."""
     locked: set[tuple[str, str]] = set()
-    known: set[tuple[str, str, str]] = set()      # (eco, directory, name)
+    known: set[tuple[str, str, str, str]] = set()  # (eco, directory, name, condition)
     for row in inventory:
         eco = row.get("ecosystem", "")
         d = os.path.dirname(row.get("file", ""))
-        known.add((eco, d, _norm(eco, row.get("package", ""))))
+        known.add((eco, d, _norm(eco, row.get("package", "")), row.get("conditional", "")))
         if row.get("version_source") in LOCKFILE_SOURCES:
             locked.add((eco, d))
 
@@ -77,9 +80,10 @@ def expand_transitive(
             continue
         roots.setdefault((eco, row["package"], version), []).append(row)
 
-    keys = sorted(roots)[:max_roots]
-    added: dict[tuple[str, str, str], dict] = {}   # (eco, directory, norm name) -> row
-    reached_by_runtime: set[tuple[str, str, str]] = set()
+    # Spend the bounded lookup budget on default roots first.
+    keys = sorted(roots, key=lambda k: (all(r.get("conditional") for r in roots[k]), k))[:max_roots]
+    added: dict[tuple[str, str, str, str], dict] = {}
+    selected: dict[tuple[str, str, str, str], dict] = {}
     for i, key in enumerate(keys, 1):
         eco, package, version = key
         root_rows = roots[key]
@@ -100,23 +104,27 @@ def expand_transitive(
                 r["depends_on"] = list(nodes[0].get("deps") or [])
         # One expansion per sub-project directory that declares this root:
         # each module installs its own tree.
-        by_dir: dict[str, list[dict]] = {}
+        by_dir: dict[tuple[str, str], list[dict]] = {}
         for r in root_rows:
-            by_dir.setdefault(os.path.dirname(r.get("file", "")), []).append(r)
-        for root_dir, dir_rows in by_dir.items():
+            directory = os.path.dirname(r.get("file", ""))
+            by_dir.setdefault((directory, r.get("conditional", "")), []).append(r)
+        for (root_dir, condition), dir_rows in by_dir.items():
             root_dev = all(r.get("scope") == "dev" for r in dir_rows)
             for node in nodes[1:]:
                 name, ver = node.get("name"), node.get("version")
                 if not name or not ver:
                     continue
                 nk = (eco, root_dir, _norm(eco, name))
-                if nk in known:
+                if (*nk, "") in known or (*nk, condition) in known:
                     continue                   # this sub-project pins it itself
-                if not root_dev:
-                    reached_by_runtime.add(nk)
-                if nk in added:
+                # Keep first-version selection within each profile. Different
+                # profiles can install different versions of the same package.
+                selection = (*nk, condition)
+                if selection in selected:
+                    if not root_dev:
+                        selected[selection].pop("scope", None)
                     continue
-                added[nk] = {
+                row = {
                     "file":           dir_rows[0]["file"],
                     "ecosystem":      eco,
                     "package":        name,
@@ -126,7 +134,14 @@ def expand_transitive(
                     "origin":         "registry",
                     "depends_on":     list(node.get("deps") or []),
                 }
-    for nk, row in added.items():
-        if nk not in reached_by_runtime:
-            row["scope"] = "dev"
+                if condition:
+                    row["conditional"] = condition
+                if root_dev:
+                    row["scope"] = "dev"
+                existing = added.setdefault((*nk, ver), row)
+                selected[selection] = existing
+                if existing is not row:
+                    merge_conditions(existing, row)
+                    if not root_dev:
+                        existing.pop("scope", None)
     return list(added.values())

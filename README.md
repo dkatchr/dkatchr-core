@@ -51,7 +51,7 @@ Most free SCA tools stop at "does this version have a CVE." dKatchr adds the lay
 |---|---|---|---|---|
 | npm | `package.json`, `package-lock.json` and `npm-shrinkwrap.json` (v1–v3), `bun.lock` (text), `yarn.lock` (Classic and Berry), `pnpm-lock.yaml` (v5, v6, v9) | npm | Yes | Yes |
 | PyPI | `requirements.txt` and requirements-file variants, `setup.py`, `setup.cfg`, `pyproject.toml`, `Pipfile.lock`, `poetry.lock`, `uv.lock`, `pdm.lock`, `pylock.toml` and named `pylock.*.toml` files | PyPI | Yes | Yes |
-| Maven / Gradle | `pom.xml` with local and Maven Central parents and imported BOMs, `build.gradle`, `build.gradle.kts`, `gradle.lockfile`, `gradle/libs.versions.toml`, `gradle.properties` | Maven | Yes | skipped_unsupported |
+| Maven / Gradle | `pom.xml` with profiles, local and Maven Central parents and imported BOMs, `build.gradle`, `build.gradle.kts`, `gradle.lockfile`, `gradle/libs.versions.toml`, `gradle.properties` | Maven | Yes | skipped_unsupported |
 | RubyGems | `Gemfile`, `Gemfile.lock` | RubyGems | Yes | Yes |
 | Go | `go.mod`, `go.work`, `go.sum` (checksum confirmation) | Go | Yes | skipped_unsupported |
 | NuGet | `*.csproj`, `*.fsproj`, `*.vbproj`, `Directory.Packages.props`, `Directory.Build.props`, `Directory.Build.targets`, repository-local imported props/targets, `project.assets.json`, `packages.lock.json`, `packages.config`, `*.deps.json` | NuGet | Yes | Yes |
@@ -78,6 +78,8 @@ SwiftPM inventory uses each pinned Git repository’s host and case-sensitive pa
 vcpkg manifests supply direct declarations, including feature dependencies, minimums and overrides. A registry baseline identifies a registry revision. The per-installation `vcpkg-lock.json` also tracks registry revisions. Only a checked-in `vcpkg_installed/vcpkg/status` supplies installed port versions and transitive edges. A declaration without installed evidence stays in `unresolved_projects`. [vcpkg versioning](https://learn.microsoft.com/en-us/vcpkg/users/versioning) · [vcpkg registry lockfile](https://github.com/microsoft/vcpkg-tool/pull/69)
 
 Cabal freeze files supply solver pins and retain version constraints. Stack supplies the completed package locations in its lock. An external snapshot produces `stack_snapshot_packages_unavailable` because its package list is outside the lock. renv records package versions and any explicit requirements. CRAN advisory lookups use packages identified as CRAN repository records.
+
+Maven profiles with `activeByDefault=true` count toward the default build. Other profiles keep their dependencies, managed pins and transitive packages in inventory with a `conditional` field such as `profile:extra` or `profile:extra (jdk)`. The scanner records property, JDK, OS and file activation without evaluating the build environment. The findings CSV includes the same field. It stays blank when the default build also includes that package version.
 
 Gradle locks carry exact versions and their configurations. Build scripts contribute unlocked declarations, including referenced catalog aliases and platforms. For NuGet, a restored assets graph takes precedence over a package lock and project declarations for the same project.
 

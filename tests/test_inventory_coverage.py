@@ -549,3 +549,71 @@ def test_vcpkg_identical_minimum_and_installed_version_keep_their_evidence(tmp_p
         ("locked/vcpkg_installed/vcpkg/status", "1.2", "exact"),
         ("unlocked/vcpkg.json", "1.2", "declared_minimum")}
     assert [d["path"] for d in result["unresolved_projects"]] == ["unlocked/vcpkg.json"]
+
+
+def test_maven_profile_chain_survives_scan_cache_and_findings(tmp_path):
+    from dkatchr.core.osv_enrichment import osv_rows_for_repo
+    from dkatchr.output.schema import RESULT_FIELDS
+
+    pom = """<project><profiles><profile><id>extra</id>
+      <activation><activeByDefault>false</activeByDefault></activation>
+      <dependencies><dependency><groupId>fixture</groupId><artifactId>root</artifactId>
+        <version>1</version></dependency></dependencies>
+    </profile></profiles></project>"""
+    gh = FixtureGitHub({"module/pom.xml": pom})
+    calls = []
+
+    def graph(*key):
+        calls.append(key)
+        return [{"name": "fixture:root", "version": "1", "deps": ["fixture:middle"]},
+                {"name": "fixture:middle", "version": "2", "deps": ["fixture:child"]},
+                {"name": "fixture:child", "version": "3", "deps": ["fixture:leaf"]},
+                {"name": "fixture:leaf", "version": "4", "deps": []}]
+
+    resolver = SimpleNamespace(get_graph=graph, SUPPORTED_ECOSYSTEMS={"Maven"})
+    scanner = Scanner(gh, InventoryCache(str(tmp_path)), {}, transitive_resolver=resolver)
+    cold = scanner.scan_repo(REPO, "", False)
+    warm = scanner.scan_repo(REPO, "", False)
+    assert warm["from_cache"] and warm["inventory"] == cold["inventory"]
+    assert calls == [("Maven", "fixture:root", "1")]
+    rows = warm["inventory"]
+    assert {r["package"]: r["version_source"] for r in rows} == {
+        "fixture:root": "declared", "fixture:middle": "transitive",
+        "fixture:child": "transitive", "fixture:leaf": "transitive"}
+    assert all(r["conditional"] == "profile:extra" for r in rows)
+    findings = osv_rows_for_repo(REPO["full_name"], rows,
+                                 {("Maven", "fixture:leaf", "4"): [{"id": "TEST-1"}]})
+    assert "conditional" in RESULT_FIELDS
+    assert [r["conditional"] for r in findings] == ["profile:extra"]
+
+
+def test_default_module_wins_over_conditional_module_during_deduplication(tmp_path):
+    deps = """<dependencies><dependency><groupId>fixture</groupId><artifactId>root</artifactId>
+        <version>1</version></dependency></dependencies>"""
+    gh = FixtureGitHub({
+        "a/pom.xml": f"<project><profiles><profile><id>extra</id>{deps}</profile></profiles></project>",
+        "b/pom.xml": f"<project>{deps}</project>",
+    })
+    result = Scanner(gh, InventoryCache(str(tmp_path)), {}).scan_repo(REPO, "", False)
+    row, = result["inventory"]
+    assert row["file"] == "b/pom.xml"
+    assert "conditional" not in row
+
+
+def test_maven_parent_pin_preserves_child_profile_attribution(tmp_path):
+    parent = """<project><groupId>fixture</groupId><artifactId>parent</artifactId><version>1</version>
+      <dependencyManagement><dependencies><dependency>
+        <groupId>fixture</groupId><artifactId>lib</artifactId><version>2</version>
+      </dependency></dependencies></dependencyManagement>
+    </project>"""
+    child = """<project><parent><groupId>fixture</groupId><artifactId>parent</artifactId>
+      <version>1</version></parent><artifactId>module</artifactId>
+      <profiles><profile><id>extra</id><dependencies><dependency>
+        <groupId>fixture</groupId><artifactId>lib</artifactId>
+      </dependency></dependencies></profile></profiles>
+    </project>"""
+    gh = FixtureGitHub({"pom.xml": parent, "module/pom.xml": child})
+    result = Scanner(gh, InventoryCache(str(tmp_path)), {}).scan_repo(REPO, "", False)
+    row, = result["inventory"]
+    assert (row["file"], row["version_source"], row["version"], row["conditional"]) == (
+        "module/pom.xml", "declared", "2", "profile:extra")

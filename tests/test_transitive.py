@@ -168,3 +168,36 @@ def test_same_package_in_two_modules_gets_a_row_per_module():
            _row("mod-b/pom.xml", "Maven", "com.fasterxml.jackson.core:jackson-databind", "2.9.10")]
     added = expand_transitive(inv, _lookup([]), SUPPORTED, 100)
     assert sorted({r["file"] for r in added}) == ["mod-a/pom.xml", "mod-b/pom.xml"]
+
+
+def test_maven_shared_transitives_keep_only_profile_specific_versions():
+    def graph(eco, name, version):
+        return [{"name": name, "version": version, "deps": ["fixture:shared", "fixture:split"]},
+                {"name": "fixture:shared", "version": "1", "deps": []},
+                {"name": "fixture:split", "version": version, "deps": []}]
+
+    inv = [_row("pom.xml", "Maven", "fixture:extra", "2", conditional="profile:extra"),
+           _row("pom.xml", "Maven", "fixture:other", "2", conditional="profile:other (jdk)"),
+           _row("pom.xml", "Maven", "fixture:standard", "1"),
+           _row("module/pom.xml", "Maven", "fixture:standard", "1", conditional="profile:local")]
+    rows = expand_transitive(inv, graph, SUPPORTED, 100)
+    assert {(r["file"], r["package"], r["version"], r.get("conditional")) for r in rows} == {
+        ("pom.xml", "fixture:shared", "1", None),
+        ("pom.xml", "fixture:split", "1", None),
+        ("pom.xml", "fixture:split", "2", "profile:extra | profile:other (jdk)"),
+        ("module/pom.xml", "fixture:shared", "1", "profile:local"),
+        ("module/pom.xml", "fixture:split", "1", "profile:local"),
+    }
+
+
+def test_conditional_pin_does_not_block_default_tree_or_take_last_lookup():
+    inv = [_row("pom.xml", "Maven", "fixture:alpha", "2", conditional="profile:extra"),
+           _row("pom.xml", "Maven", "fixture:standard", "1")]
+
+    def graph(eco, name, version):
+        return [{"name": name, "version": version, "deps": ["fixture:alpha"]},
+                {"name": "fixture:alpha", "version": "1", "deps": []}]
+
+    row, = expand_transitive(inv, graph, SUPPORTED, 1)
+    assert (row["package"], row["version"]) == ("fixture:alpha", "1")
+    assert "conditional" not in row

@@ -6,6 +6,8 @@ Project resolution and coverage run before repository-wide deduplication. Keep G
 
 A pom's own `<dependencyManagement>` entries that no declaration claims are reported as `inferred` (`version_source` "managed"): they pin transitives the build may pull. Imported BOMs (`scope` import) are not reported.
 
+Keep Maven profiles separate during property interpolation, version management and transitive expansion. Only `activeByDefault=true` joins the base model. Other profiles contribute `conditional` rows marked `profile:<id>` with any activation kinds in parentheses. Carry the marker into findings. Merge alternative paths with ` | ` and clear the marker when a default path reaches the same package version. A conditional pin must never override a default version or block resolution of the default tree.
+
 For a NuGet package/version found in several files, preserve every contributing path in `source_files`. Consumers comparing directories use this list, falling back to `file` for a single source. The primary attribution prefers a declaration, then restored evidence, then an inferred dependency. Version precision describes the strongest evidence for the repository-wide row. Each project's coverage diagnostic describes its own evidence.
 
 Exercise these rules through the scanner with synthetic manifests in `tests/test_inventory_coverage.py` and through the parsers in `tests/test_build_projects.py`.

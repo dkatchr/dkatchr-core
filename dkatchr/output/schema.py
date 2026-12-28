@@ -51,6 +51,8 @@ RESULT_FIELDS = [
     # Runtime scanning (additive): end-of-life date of the runtime / OS
     # release line ("past" when only flagged without a date), empty otherwise.
     "eol_date", "version_kind", "requirement",
+    # Maven profiles required to include this package version.
+    "conditional",
 ]
 
 
@@ -67,6 +69,7 @@ def empty_row(repo_full_name: str, dep: dict) -> dict:
         "requirement":    dep.get("requirement", ""),
         "origin":         dep.get("origin", "registry"),
         "scope":          dep.get("scope", ""),
+        "conditional":    dep.get("conditional", ""),
         "source":         "",
         "status":         "",
         "reason":         "",

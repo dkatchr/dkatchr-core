@@ -11,7 +11,7 @@ import os
 from dkatchr.config import LOCKFILE_SOURCES
 from dkatchr.manifest_text import manifest_text
 from dkatchr.parsers import manifest_handler, project_ecosystem
-from dkatchr.parsers._common import mark_dev_closure
+from dkatchr.parsers._common import mark_dev_closure, merge_conditions
 from dkatchr.parsers._diagnostics import malformed, report_issue
 
 
@@ -111,7 +111,7 @@ def _to_row(file_path: str, ecosystem: str, dep: dict) -> dict:
     # only when the format records one (absent = no signal, deliberately
     # NOT materialized: absence must never read as public or private).
     # Consumed by the Dependency Confusion Exposure audit check.
-    for key in ("requirement", "configurations", "indirect", "origin_path", "replaces",
+    for key in ("requirement", "conditional", "configurations", "indirect", "origin_path", "replaces",
                 "checksum_confirmed", "retracted", "registry_baseline", "port_version"):
         if key in dep:
             row[key] = dep[key]
@@ -229,7 +229,11 @@ def dedupe_inventory(inventory: list[dict]) -> list[dict]:
         if len(group) == 1:
             rows.append(group[0])
             continue
-        primary = min(group, key=_attribution_priority)
+        # A parent POM can pin the version a child uses only in a profile.
+        # Management alone is not evidence that a default build installs it.
+        if group[0].get("ecosystem") == "Maven":
+            group = [r for r in group if r.get("version_source") != "managed"] or group
+        primary = min(group, key=lambda row: (bool(row.get("conditional")), _attribution_priority(row)))
         kept = primary.copy()
         if kept.get("ecosystem") == "NuGet":
             paths = {path for dep in group for path in dep.get("source_files", [dep["file"]])}
@@ -243,6 +247,7 @@ def dedupe_inventory(inventory: list[dict]) -> list[dict]:
 
 
 def _merge_evidence(kept: dict, other: dict) -> None:
+    merge_conditions(kept, other)
     # A lockfile pinned this exact version, so it IS resolved, even when
     # the declared row (kept above for blame) is the one that survives.
     # Leaving it "declared" made osv_enrich skip the version whenever the
